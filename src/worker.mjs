@@ -2806,6 +2806,9 @@ export async function fetch(request, env = {}, ctx = {}) {
     if (path === "/robots.txt") {
       return textResponse(ROBOTS_TXT, "text/plain");
     }
+    if (path === "/e4c9a17b3f5248d0a6e18c4b9d20f73a.txt") {
+      return textResponse("e4c9a17b3f5248d0a6e18c4b9d20f73a", "text/plain");
+    }
     if (path === "/sitemap.xml") {
       return textResponse(SITEMAP_XML, "application/xml");
     }
