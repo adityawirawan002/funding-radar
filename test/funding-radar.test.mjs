@@ -638,6 +638,7 @@ describe("FundingRadar — Alerts, SSRF Blocking, Scheduled Dedup & MCP", () => 
     const freeData = await (await worker.fetch(new Request("https://funding.monis.dpdns.org/api/opportunities"), env)).json();
     assert.equal(freeData.ok, true);
     assert.equal(freeData.tier, "free");
+    assert.equal(freeData.count, 3, "default GET /api/opportunities without ?limit must not collapse to 1");
     assert.ok(freeData.opportunities.some((o) => o.symbol === "XMR"));
     assert.ok(!freeData.opportunities.some((o) => o.symbol === "TINY"));
 

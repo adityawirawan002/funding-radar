@@ -846,9 +846,9 @@ export function __resetSnapshotCache() {
 export async function loadSnapshot(env = {}) {
   const fetchedAt = new Date().toISOString();
   const timeoutMs = Number(env.UPSTREAM_TIMEOUT_MS || 7000);
-  const gateTimeoutMs = Number(env.GATE_TIMEOUT_MS || 4500);
+  const gateTimeoutMs = Number(env.GATE_TIMEOUT_MS || 3500);
 
-  const [
+  let [
     hlMetaRes,
     hlPredRes,
     lighterRes,
@@ -883,6 +883,18 @@ export async function loadSnapshot(env = {}) {
     timedFetch("bitget_contracts", () => fetchJson(UPSTREAMS.bitgetContracts, { timeoutMs })),
     timedFetch("gate", () => fetchJson(UPSTREAMS.gateContracts, { timeoutMs: gateTimeoutMs }))
   ]);
+
+  // Hyperliquid metaAndAssetCtxs provides HL OI; do 1 fast retry on transient timeout/error.
+  if (!hlMetaRes.ok) {
+    hlMetaRes = await timedFetch("hl_meta_retry", () =>
+      fetchJson(UPSTREAMS.hyperliquid, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ type: "metaAndAssetCtxs" }),
+        timeoutMs
+      })
+    );
+  }
 
   const coinsMap = new Map();
   const countsByVenue = {
@@ -2096,6 +2108,7 @@ function publicOpportunity(opp, { pro = false } = {}) {
 }
 
 function intParam(value, fallback, min, max) {
+  if (value === null || value === undefined || value === "") return fallback;
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, Math.floor(n)));
@@ -2190,7 +2203,11 @@ async function handleOpportunities(request, env, { pro = false } = {}) {
     minOiParam !== null && minOiParam !== "" && Number.isFinite(Number(minOiParam))
       ? Math.max(0, Number(minOiParam))
       : 500_000;
-  const minApr = Number.isFinite(Number(sp.get("minApr"))) ? Number(sp.get("minApr")) : 0;
+  const minAprParam = sp.get("minApr");
+  const minApr =
+    minAprParam !== null && minAprParam !== "" && Number.isFinite(Number(minAprParam))
+      ? Number(minAprParam)
+      : 0;
   const minNetApr = pro ? sp.get("minNetApr") : null;
   const symbol = sp.get("symbol") || "";
 
