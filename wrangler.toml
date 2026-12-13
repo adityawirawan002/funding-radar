@@ -1,0 +1,37 @@
+name = "funding-radar"
+main = "dist/worker.mjs"
+compatibility_date = "2026-12-13"
+workers_dev = true
+
+# Custom domain. The monis.dpdns.org zone must be active in the same
+# Cloudflare account. Wrangler creates the DNS record and certificate.
+routes = [
+  { pattern = "funding.monis.dpdns.org", custom_domain = true }
+]
+
+[vars]
+PUBLIC_BASE_URL = "https://funding.monis.dpdns.org"
+SNAPSHOT_TTL_SECONDS = "25"
+# Optional public Telegram alpha funnel channel (posts <=1 top spread alert / 60m):
+# PUBLIC_TG_CHANNEL_ID = "@your_channel"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+# SIGNING_SECRET is a Worker secret, never a var:
+#   npx wrangler secret put SIGNING_SECRET
+#
+# Optional Telegram bot token for Pro Telegram alerts + Public Alpha Funnel:
+#   npx wrangler secret put FUNDING_TG_BOT_TOKEN
+#
+# Recommended KV namespace for Pro push alerts, 6h dedup, public channel
+# rate-limiting, and idempotent /api/activate replay protection:
+#   npx wrangler kv namespace create FUNDING_KV
+# then uncomment and paste the returned id:
+#
+# [[kv_namespaces]]
+# binding = "FUNDING_KV"
+# id = "<paste-id>"
+
+[observability]
+enabled = true

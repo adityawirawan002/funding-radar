@@ -1,0 +1,13 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "name": "io.github.adityawirawan002/funding-radar",
+  "description": "Cross-venue perp funding rate arbitrage radar API, MCP, and Discord/Telegram alerts.",
+  "version": "1.0.0",
+  "websiteUrl": "https://funding.monis.dpdns.org",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://funding.monis.dpdns.org/mcp"
+    }
+  ]
+}

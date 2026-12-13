@@ -1,0 +1,1166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FundingRadar — Cross-Venue Perp Funding & Basis Arbitrage Radar</title>
+  <meta name="description" content="Real-time cross-venue perpetual futures funding rate arbitrage scanner across Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io. Free live spreads & MCP server; $9/$25 Base/Solana USDC Pro desk & Discord/Telegram push alerts.">
+  <meta name="theme-color" content="#07090b">
+  <meta property="og:title" content="FundingRadar — Cross-Venue Perp Funding Arbitrage Radar">
+  <meta property="og:description" content="Live annualized funding rate spreads across 8 perp venues, DEX-only mode, fee-adjusted net APR, free MCP server, and 5-minute Discord/Telegram alerts.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://funding.monis.dpdns.org/">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <style>
+    :root{
+      --bg:#07090b;
+      --panel:#0d1014;
+      --panel-2:#12171e;
+      --panel-3:#161c24;
+      --line:#1f2732;
+      --line-soft:rgba(255,255,255,.07);
+      --text:#edeae0;
+      --muted:#8d97a6;
+      --muted-2:#626c7a;
+      --emerald:#34d399;
+      --emerald-dim:rgba(52,211,153,.12);
+      --amber:#f59e0b;
+      --amber-dim:rgba(245,158,11,.12);
+      --rose:#fb7185;
+      --rose-dim:rgba(251,113,133,.12);
+      --serif:"Iowan Old Style","Palatino Linotype","Book Antiqua",Palatino,Georgia,serif;
+      --mono:"SFMono-Regular",ui-monospace,Menlo,Consolas,monospace;
+      --sans:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+    }
+    *{box-sizing:border-box}
+    [hidden]{display:none!important}
+    html{scroll-behavior:smooth;overflow-x:hidden}
+    body{
+      margin:0;
+      min-height:100vh;
+      overflow-x:hidden;
+      color:var(--text);
+      background:
+        radial-gradient(1080px 540px at 6% -10%,rgba(52,211,153,.09),transparent 60%),
+        radial-gradient(880px 480px at 94% -4%,rgba(245,158,11,.065),transparent 58%),
+        var(--bg);
+      font-family:var(--sans);
+      -webkit-font-smoothing:antialiased;
+      text-rendering:optimizeLegibility;
+    }
+    a{color:inherit}
+    button,input,select{font:inherit}
+    button{cursor:pointer}
+    ::selection{background:var(--emerald);color:#06120e}
+    .wrap{max-width:1280px;margin:0 auto;padding:0 24px}
+
+    /* Topbar */
+    .topbar{
+      position:sticky;top:0;z-index:50;
+      display:flex;align-items:center;justify-content:space-between;gap:14px;
+      padding:14px 24px;
+      border-bottom:1px solid var(--line-soft);
+      background:rgba(7,9,11,.84);
+      backdrop-filter:blur(16px);
+    }
+    .brand{
+      display:flex;align-items:center;gap:10px;text-decoration:none;
+      font-family:var(--mono);font-size:12px;letter-spacing:.2em;font-weight:700;
+      white-space:nowrap;
+    }
+    .brand-mark{
+      width:30px;height:30px;border-radius:8px;
+      background:var(--emerald);color:#06120e;
+      display:grid;place-items:center;
+      font-family:var(--serif);font-size:18px;font-weight:800;letter-spacing:0;
+      box-shadow:0 0 24px rgba(52,211,153,.24);
+      flex-shrink:0;
+    }
+    .nav{
+      display:flex;align-items:center;gap:22px;
+      font-family:var(--mono);font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);
+    }
+    .nav a{text-decoration:none;transition:color .16s}
+    .nav a:hover{color:var(--emerald)}
+    .top-right{display:flex;align-items:center;gap:10px}
+    .live-pill{
+      display:inline-flex;align-items:center;gap:7px;
+      padding:6px 11px;border-radius:999px;
+      border:1px solid rgba(52,211,153,.28);background:rgba(52,211,153,.07);
+      color:var(--emerald);font-family:var(--mono);font-size:10px;letter-spacing:.12em;
+      white-space:nowrap;
+    }
+    .dot{width:6px;height:6px;border-radius:50%;background:var(--emerald);animation:pulse 2.2s infinite}
+    @keyframes pulse{
+      0%{box-shadow:0 0 0 0 rgba(52,211,153,.5)}
+      70%{box-shadow:0 0 0 7px rgba(52,211,153,0)}
+      100%{box-shadow:0 0 0 0 rgba(52,211,153,0)}
+    }
+    .pro-chip{
+      display:none;padding:6px 10px;border-radius:999px;
+      background:var(--emerald);color:#06120e;
+      font-family:var(--mono);font-size:10px;font-weight:800;letter-spacing:.12em;
+    }
+    .pro-chip.on{display:inline-flex}
+
+    /* Hero */
+    .hero{padding:64px 0 32px}
+    .eyebrow{
+      font-family:var(--mono);font-size:10px;letter-spacing:.22em;text-transform:uppercase;
+      color:var(--muted);margin-bottom:18px;
+    }
+    h1{
+      font-family:var(--serif);font-weight:400;
+      font-size:clamp(40px,6.4vw,80px);
+      line-height:.98;letter-spacing:-.042em;margin:0;max-width:920px;
+    }
+    h1 em{font-style:italic;color:var(--emerald)}
+    .lede{max-width:660px;margin:20px 0 0;color:#b4b8be;font-size:15.5px;line-height:1.65}
+    .lede strong{color:var(--text);font-weight:600}
+    .hero-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:26px}
+    .btn{
+      display:inline-flex;align-items:center;justify-content:center;gap:8px;
+      min-height:42px;padding:0 16px;border-radius:9px;
+      text-decoration:none;font-family:var(--mono);font-size:11px;letter-spacing:.08em;
+      transition:transform .16s,border-color .16s,background .16s,color .16s;
+      white-space:nowrap;
+    }
+    .btn:hover{transform:translateY(-1px)}
+    .btn.primary{background:var(--emerald);border:1px solid var(--emerald);color:#06120e;font-weight:800}
+    .btn.ghost{background:rgba(255,255,255,.025);border:1px solid var(--line);color:var(--text)}
+    .btn.ghost:hover{border-color:#364252}
+    .btn.sm{min-height:34px;padding:0 12px;font-size:10px}
+    .btn.danger{background:transparent;border:1px solid rgba(251,113,133,.35);color:var(--rose)}
+    .btn:disabled{opacity:.55;cursor:wait;transform:none}
+
+    /* KPI Ticker */
+    .ticker-inner{
+      display:grid;grid-template-columns:repeat(4,1fr);
+      border-top:1px solid var(--line);border-bottom:1px solid var(--line);
+      background:rgba(13,16,20,.65);
+    }
+    .tick{padding:16px 18px;border-right:1px solid var(--line);min-width:0}
+    .tick:last-child{border-right:0}
+    .tick b{
+      display:block;font-family:var(--serif);font-size:28px;font-weight:400;line-height:1.1;
+      font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+    }
+    .tick b.green{color:var(--emerald)}
+    .tick span{
+      display:block;margin-top:5px;
+      font-family:var(--mono);font-size:9px;letter-spacing:.15em;text-transform:uppercase;color:var(--muted);
+    }
+
+    /* Venue Strip */
+    .venue-strip{
+      display:flex;flex-wrap:wrap;align-items:center;gap:8px;
+      padding:16px 0 4px;
+    }
+    .venue-pill{
+      display:inline-flex;align-items:center;gap:6px;
+      padding:5px 10px;border-radius:999px;
+      border:1px solid var(--line);background:var(--panel);
+      font-family:var(--mono);font-size:10px;color:var(--muted);
+    }
+    .venue-pill.live{color:var(--text);border-color:rgba(52,211,153,.24)}
+    .v-dot{width:6px;height:6px;border-radius:50%;background:var(--muted-2)}
+    .venue-pill.live .v-dot{background:var(--emerald)}
+    .v-tag{
+      font-size:8.5px;padding:1px 5px;border-radius:4px;text-transform:uppercase;letter-spacing:.08em;
+      background:rgba(255,255,255,.06);color:var(--muted);
+    }
+    .venue-pill.dex .v-tag{background:var(--emerald-dim);color:var(--emerald)}
+
+    /* Main Layout */
+    .layout{
+      display:grid;grid-template-columns:minmax(0,1fr) 348px;gap:24px;
+      align-items:start;margin:24px auto 72px;
+    }
+    .panel{
+      background:var(--panel);border:1px solid var(--line);border-radius:14px;
+      overflow:hidden;
+    }
+
+    /* Controls Bar */
+    .controls{
+      display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;
+      padding:14px 16px;border-bottom:1px solid var(--line);background:var(--panel-2);
+    }
+    .ctrl-group{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+    .seg{
+      display:inline-flex;border:1px solid var(--line);border-radius:8px;
+      background:var(--bg);padding:2px;
+    }
+    .seg button{
+      border:0;background:transparent;color:var(--muted);
+      padding:6px 11px;border-radius:6px;
+      font-family:var(--mono);font-size:10px;letter-spacing:.08em;text-transform:uppercase;
+      transition:background .15s,color .15s;
+    }
+    .seg button.active{background:var(--emerald);color:#06120e;font-weight:800}
+    .chip-btn{
+      border:1px solid var(--line);background:var(--bg);color:var(--muted);
+      padding:6px 10px;border-radius:7px;
+      font-family:var(--mono);font-size:10px;letter-spacing:.06em;
+      transition:border-color .15s,color .15s,background .15s;
+    }
+    .chip-btn.active{border-color:var(--emerald);background:var(--emerald-dim);color:var(--emerald);font-weight:700}
+    .search-input{
+      width:146px;padding:7px 10px;border-radius:8px;
+      border:1px solid var(--line);background:var(--bg);color:var(--text);
+      font-family:var(--mono);font-size:11px;outline:none;
+    }
+    .search-input:focus{border-color:var(--emerald)}
+    .meta-bar{
+      display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;
+      padding:10px 16px;border-bottom:1px solid var(--line-soft);
+      font-family:var(--mono);font-size:10px;color:var(--muted);
+    }
+
+    /* Spread Matrix Table */
+    .table-wrap{width:100%;overflow-x:auto}
+    table.matrix{
+      width:100%;border-collapse:collapse;
+      font-variant-numeric:tabular-nums;
+    }
+    table.matrix th{
+      text-align:left;padding:11px 14px;
+      font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;
+      color:var(--muted);border-bottom:1px solid var(--line);background:rgba(255,255,255,.015);
+      white-space:nowrap;
+    }
+    table.matrix th.num,table.matrix td.num{text-align:right}
+    table.matrix tbody tr.row-main{
+      border-bottom:1px solid var(--line-soft);
+      transition:background .12s;cursor:pointer;
+    }
+    table.matrix tbody tr.row-main:hover{background:rgba(52,211,153,.04)}
+    table.matrix td{padding:12px 14px;vertical-align:middle;font-size:13px}
+    .sym-cell{display:flex;flex-direction:column;gap:2px}
+    .sym-name{font-family:var(--mono);font-size:13.5px;font-weight:700;color:var(--text)}
+    .sym-sub{font-family:var(--mono);font-size:10px;color:var(--muted)}
+    .leg{display:flex;flex-direction:column;gap:2px}
+    .leg-venue{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600}
+    .leg-badge{
+      font-family:var(--mono);font-size:8.5px;padding:1px 5px;border-radius:4px;
+      text-transform:uppercase;letter-spacing:.06em;
+    }
+    .leg-badge.short{background:var(--emerald-dim);color:var(--emerald)}
+    .leg-badge.long{background:var(--amber-dim);color:var(--amber)}
+    .leg-apr{font-family:var(--mono);font-size:11px;color:var(--muted)}
+    .apr-pos{color:var(--emerald)}
+    .apr-neg{color:var(--rose)}
+    .spread-gross{font-family:var(--mono);font-size:14px;font-weight:700;color:var(--emerald)}
+    .spread-net{font-family:var(--mono);font-size:13px;font-weight:600}
+    .spread-net.neg{color:var(--rose)}
+    .spread-net.pos{color:var(--text)}
+    .sub-metric{display:block;font-family:var(--mono);font-size:9.5px;color:var(--muted);margin-top:2px}
+    .score-pill{
+      display:inline-flex;align-items:center;justify-content:center;min-width:34px;
+      padding:3px 7px;border-radius:6px;
+      font-family:var(--mono);font-size:11px;font-weight:700;
+      background:rgba(255,255,255,.06);color:var(--text);
+    }
+    .score-pill.hi{background:var(--emerald-dim);color:var(--emerald)}
+    .score-pill.mid{background:var(--amber-dim);color:var(--amber)}
+
+    /* Expandable Detail Row */
+    tr.row-detail td{
+      padding:0 14px 14px;border-bottom:1px solid var(--line);
+      background:rgba(22,28,36,.6);
+    }
+    .detail-box{padding-top:12px}
+    .detail-head{
+      display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;
+      font-family:var(--mono);font-size:10px;color:var(--muted);margin-bottom:10px;
+    }
+    .venue-grid{
+      display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:8px;
+    }
+    .v-card{
+      padding:9px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);
+      font-family:var(--mono);
+    }
+    .v-card-top{display:flex;justify-content:space-between;align-items:center;font-size:10px;color:var(--muted)}
+    .v-card-apr{font-size:13px;font-weight:700;margin-top:4px}
+    .v-card-raw{font-size:9.5px;color:var(--muted-2);margin-top:2px}
+
+    /* Empty / Error State */
+    .state-box{
+      padding:42px 20px;text-align:center;color:var(--muted);
+      font-family:var(--mono);font-size:12px;
+    }
+    .state-box strong{display:block;color:var(--text);margin-bottom:6px;font-size:14px}
+
+    /* Sidebar */
+    .sidebar{display:flex;flex-direction:column;gap:16px}
+    .card{
+      background:var(--panel);border:1px solid var(--line);border-radius:14px;
+      padding:18px;
+    }
+    .card-kicker{
+      font-family:var(--mono);font-size:9.5px;letter-spacing:.18em;text-transform:uppercase;
+      color:var(--emerald);margin-bottom:8px;
+    }
+    .card h3{font-family:var(--serif);font-size:23px;font-weight:400;margin:0 0 8px}
+    .card p{margin:0 0 14px;color:var(--muted);font-size:13px;line-height:1.55}
+    .plan-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
+    .plan-tile{
+      padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--panel-2);
+      text-align:left;color:var(--text);transition:border-color .15s;
+    }
+    .plan-tile:hover,.plan-tile.featured{border-color:rgba(52,211,153,.45)}
+    .plan-price{font-family:var(--serif);font-size:24px;line-height:1.1}
+    .plan-term{font-family:var(--mono);font-size:9.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.1em;margin-top:3px}
+    .feature-list{
+      list-style:none;padding:0;margin:0 0 14px;
+      display:flex;flex-direction:column;gap:6px;font-size:12.5px;color:#c7cbd2;
+    }
+    .feature-list li::before{content:"→ ";color:var(--emerald);font-family:var(--mono)}
+    .code-box{
+      padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:var(--bg);
+      font-family:var(--mono);font-size:10.5px;color:#d6dce6;
+      overflow-x:auto;white-space:nowrap;margin-bottom:10px;
+    }
+
+    /* Forms */
+    .field{margin-bottom:11px}
+    .field label{
+      display:block;font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;
+      text-transform:uppercase;color:var(--muted);margin-bottom:5px;
+    }
+    .field input[type="text"],.field input[type="url"],.field input[type="number"]{
+      width:100%;padding:9px 11px;border-radius:8px;
+      border:1px solid var(--line);background:var(--bg);color:var(--text);
+      font-family:var(--mono);font-size:11.5px;outline:none;
+    }
+    .field input:focus{border-color:var(--emerald)}
+    .field-row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+    .check-row{
+      display:flex;align-items:center;gap:8px;margin:10px 0 12px;
+      font-family:var(--mono);font-size:11px;color:var(--text);
+    }
+    .msg{
+      margin-top:10px;padding:9px 11px;border-radius:8px;
+      font-family:var(--mono);font-size:10.5px;line-height:1.45;word-break:break-word;
+    }
+    .msg.ok{background:var(--emerald-dim);border:1px solid rgba(52,211,153,.3);color:var(--emerald)}
+    .msg.err{background:var(--rose-dim);border:1px solid rgba(251,113,133,.3);color:var(--rose)}
+
+    /* Modal */
+    .modal-backdrop{
+      position:fixed;inset:0;z-index:100;
+      background:rgba(3,5,7,.78);backdrop-filter:blur(8px);
+      display:grid;place-items:center;padding:18px;
+    }
+    .modal{
+      width:100%;max-width:520px;max-height:92vh;overflow-y:auto;
+      background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:22px;
+    }
+    .modal-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
+    .modal-head h3{font-family:var(--serif);font-size:25px;font-weight:400;margin:0}
+    .close-btn{
+      width:32px;height:32px;border-radius:8px;border:1px solid var(--line);
+      background:var(--panel-2);color:var(--text);font-size:16px;
+    }
+    .addr-box{
+      display:flex;align-items:center;justify-content:space-between;gap:8px;
+      padding:10px 12px;border-radius:9px;border:1px solid var(--line);background:var(--bg);
+      font-family:var(--mono);font-size:11px;margin:8px 0 12px;
+    }
+    .addr-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .divider{height:1px;background:var(--line);margin:16px 0}
+
+    /* Footer */
+    footer{
+      border-top:1px solid var(--line);padding:26px 0 42px;
+      color:var(--muted);font-size:12px;
+    }
+    .foot-inner{
+      display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;
+    }
+    .foot-links{
+      display:flex;flex-wrap:wrap;gap:16px;
+      font-family:var(--mono);font-size:10.5px;letter-spacing:.08em;
+    }
+    .foot-links a{text-decoration:none;color:var(--muted);transition:color .15s}
+    .foot-links a:hover{color:var(--emerald)}
+    .foot-note{margin-top:12px;font-family:var(--mono);font-size:10px;color:var(--muted-2);line-height:1.6}
+
+    /* Responsive */
+    @media (max-width: 980px){
+      .layout{grid-template-columns:1fr}
+      .nav{display:none}
+      .ticker-inner{grid-template-columns:repeat(2,1fr)}
+      .tick:nth-child(2){border-right:0}
+      .tick:nth-child(1),.tick:nth-child(2){border-bottom:1px solid var(--line)}
+    }
+    @media (max-width: 640px){
+      .wrap{padding:0 14px}
+      .topbar{padding:12px 14px}
+      .hero{padding:38px 0 22px}
+      .tick{padding:13px 12px}
+      .tick b{font-size:22px}
+      .controls{padding:12px}
+      .search-input{width:100%}
+      table.matrix th:nth-child(6),table.matrix td:nth-child(6){display:none}
+      table.matrix th,table.matrix td{padding:10px 8px;font-size:11.5px}
+      .sym-name{font-size:12px}
+      .spread-gross{font-size:12.5px}
+      .plan-grid,.field-row{grid-template-columns:1fr}
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">
+      <span class="brand-mark">F</span>
+      <span>FUNDINGRADAR</span>
+    </a>
+    <nav class="nav" aria-label="Primary">
+      <a href="#spreads">Live Spreads</a>
+      <a href="#venues">Venues</a>
+      <a href="#pro-desk">Pro Alerts</a>
+      <a href="#mcp">Free MCP</a>
+    </nav>
+    <div class="top-right">
+      <span class="pro-chip" id="pro-chip">PRO ACTIVE</span>
+      <span class="live-pill" id="live-pill"><span class="dot"></span><span id="live-count">SCANNING</span></span>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <div class="eyebrow">Cross-Venue Perpetual Funding &amp; Basis Arbitrage · Zero API Keys · Zero KYC</div>
+      <h1>Capture the <em>spread</em> before funding flips.</h1>
+      <p class="lede">
+        Live annualized funding rate spreads across <strong>Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io</strong> — normalized to exact venue intervals, filtered by Hyperliquid Open Interest, and adjusted for conservative 7-day round-trip taker fees.
+      </p>
+      <div class="hero-actions">
+        <button class="btn primary" type="button" data-action="open-pro">Unlock Pro Desk ($9 / 7d USDC)</button>
+        <a class="btn ghost" href="#mcp">Connect Free MCP</a>
+        <a class="btn ghost" href="/api/opportunities" target="_blank" rel="noopener">Live JSON Feed</a>
+      </div>
+    </section>
+
+    <section class="ticker" aria-label="Live metrics">
+      <div class="ticker-inner">
+        <div class="tick">
+          <b class="green" id="kpi-top-apr">—</b>
+          <span>Top Gross Spread (≥$500K OI)</span>
+        </div>
+        <div class="tick">
+          <b id="kpi-top-sym">—</b>
+          <span>Leading Liquid Pair</span>
+        </div>
+        <div class="tick">
+          <b id="kpi-liquid-pairs">—</b>
+          <span>Liquid Arb Pairs</span>
+        </div>
+        <div class="tick">
+          <b id="kpi-venues">—</b>
+          <span>Live Perp Venues</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="venue-strip" id="venues" aria-label="Venue status">
+      <span class="venue-pill">Loading live venue feeds…</span>
+    </section>
+
+    <section class="layout" id="spreads">
+      <div class="panel">
+        <div class="controls">
+          <div class="ctrl-group">
+            <div class="seg" role="group" aria-label="Venue universe">
+              <button type="button" class="active" data-mode="all">All Venues</button>
+              <button type="button" data-mode="dex">DEX-Only</button>
+            </div>
+            <button type="button" class="chip-btn active" data-oi="500000">OI ≥ $500K</button>
+            <button type="button" class="chip-btn" data-oi="2000000">≥ $2M</button>
+            <button type="button" class="chip-btn" data-oi="10000000">≥ $10M</button>
+            <button type="button" class="chip-btn" data-oi="0">All OI</button>
+          </div>
+          <div class="ctrl-group">
+            <input class="search-input" id="symbol-search" type="text" placeholder="Filter symbol (XMR)…" aria-label="Filter symbol">
+            <button class="btn ghost sm" type="button" data-action="refresh">Refresh</button>
+            <button class="btn ghost sm" type="button" id="csv-btn" data-action="download-csv" hidden>CSV</button>
+          </div>
+        </div>
+
+        <div class="meta-bar">
+          <span id="feed-status">Fetching live venue rates…</span>
+          <span id="tier-status">Free Tier · Top 12 Spreads</span>
+        </div>
+
+        <div class="table-wrap">
+          <table class="matrix" aria-label="Top Funding Arbitrage Spreads">
+            <thead>
+              <tr>
+                <th>Symbol / HL OI</th>
+                <th>Short Leg</th>
+                <th>Long Leg</th>
+                <th class="num">Gross APR</th>
+                <th class="num">Est. Net (7d)</th>
+                <th class="num">Score / Venues</th>
+              </tr>
+            </thead>
+            <tbody id="matrix-body">
+              <tr><td colspan="6" class="state-box"><strong>Scanning 8 perp venues…</strong>Normalizing 1h, 4h, and 8h funding rates to annualized APR.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <aside class="sidebar" id="pro-desk">
+        <div class="card" id="pro-card">
+          <div class="card-kicker">Zero-KYC Self-Serve USDC</div>
+          <h3>FundingRadar Pro Desk</h3>
+          <p>Instant stateless HMAC bearer key verified directly on Base or Solana mainnet. No Stripe, no email, no account table.</p>
+          <div class="plan-grid">
+            <button type="button" class="plan-tile" data-action="open-pro" data-plan-pick="pass7">
+              <div class="plan-price">$9</div>
+              <div class="plan-term">7-Day Pass · USDC</div>
+            </button>
+            <button type="button" class="plan-tile featured" data-action="open-pro" data-plan-pick="pro30">
+              <div class="plan-price">$25</div>
+              <div class="plan-term">30-Day Pro · Best Value</div>
+            </button>
+          </div>
+          <ul class="feature-list">
+            <li>Top 100 spreads + full per-venue APR matrix</li>
+            <li>Real-time 5-min Discord Webhook &amp; Telegram alerts</li>
+            <li>CSV export + custom net APR &amp; OI filters</li>
+            <li>Pro MCP tool (<code>get_pro_funding_arbs</code>)</li>
+          </ul>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn primary" style="flex:1" type="button" data-action="open-pro">Activate / Enter Key</button>
+            <button class="btn ghost sm" id="signout-btn" type="button" data-action="signout" hidden>Sign Out</button>
+          </div>
+        </div>
+
+        <div class="card" id="alerts-card" hidden>
+          <div class="card-kicker">5-Min Cron · 6h Dedup</div>
+          <h3>Discord &amp; Telegram Alerts</h3>
+          <p>Push instant alerts whenever a liquid spread crosses your APR threshold.</p>
+          <form id="alerts-form">
+            <div class="field">
+              <label for="alert-discord">Discord Webhook URL</label>
+              <input id="alert-discord" type="url" placeholder="https://discord.com/api/webhooks/...">
+            </div>
+            <div class="field">
+              <label for="alert-tg">Telegram Chat ID or @channel</label>
+              <input id="alert-tg" type="text" placeholder="-1001234567890 or @my_alerts">
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label for="alert-apr">Min Gross APR (%)</label>
+                <input id="alert-apr" type="number" min="0" max="5000" step="1" value="40">
+              </div>
+              <div class="field">
+                <label for="alert-oi">Min HL OI ($)</label>
+                <input id="alert-oi" type="number" min="0" step="100000" value="500000">
+              </div>
+            </div>
+            <div class="field">
+              <label for="alert-symbol">Optional Symbol Filter</label>
+              <input id="alert-symbol" type="text" placeholder="Leave blank for all coins">
+            </div>
+            <label class="check-row">
+              <input id="alert-dex" type="checkbox">
+              <span>DEX-Only spreads (HL / Lighter / dYdX / Aster)</span>
+            </label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn primary sm" style="flex:1" type="submit">Save Alerts</button>
+              <button class="btn ghost sm" type="button" data-action="test-alert">Send Test</button>
+              <button class="btn danger sm" type="button" data-action="delete-alert">Delete</button>
+            </div>
+            <div id="alert-msg" class="msg" hidden></div>
+          </form>
+        </div>
+
+        <div class="card" id="mcp">
+          <div class="card-kicker">Streamable HTTP + Stdio</div>
+          <h3>Free Agent MCP Server</h3>
+          <p>Connect Claude, Cursor, Windsurf, or Codex to 3 live funding tools with zero API keys.</p>
+          <div class="code-box" id="mcp-url-box">https://funding.monis.dpdns.org/mcp</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn ghost sm" type="button" data-action="copy" data-copy="https://funding.monis.dpdns.org/mcp">Copy MCP URL</button>
+            <a class="btn ghost sm" href="/openapi.json" target="_blank" rel="noopener">OpenAPI</a>
+            <a class="btn ghost sm" href="/llms.txt" target="_blank" rel="noopener">llms.txt</a>
+          </div>
+        </div>
+      </aside>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <div class="foot-inner">
+        <div class="foot-links">
+          <a href="https://glama.ai/mcp/connectors/io.github.adityawirawan002/funding-radar" rel="noopener">Glama MCP</a>
+          <a href="https://sharp.monis.dpdns.org" rel="noopener">Sharp</a>
+          <a href="https://route.monis.dpdns.org" rel="noopener">AgentRoute</a>
+          <a href="https://tools.monis.dpdns.org" rel="noopener">MoniTools</a>
+        </div>
+        <div class="foot-links">
+          <a href="/api/health">Health</a>
+          <a href="/openapi.json">OpenAPI</a>
+          <a href="/server.json">server.json</a>
+          <a href="/llms.txt">llms.txt</a>
+        </div>
+      </div>
+      <div class="foot-note">
+        FundingRadar v1.0.0 — Read-only perpetual funding analytics across public exchange endpoints. Est. Net APR amortizes conservative 2× round-trip taker fees over a 7-day holding period. Not financial advice; no custody or order execution.
+      </div>
+    </div>
+  </footer>
+
+  <div class="modal-backdrop" id="modal" hidden role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="modal-title">Activate FundingRadar Pro</h3>
+        <button class="close-btn" type="button" data-action="close-modal" aria-label="Close">×</button>
+      </div>
+      <div class="plan-grid">
+        <button type="button" class="plan-tile modal-plan" data-plan="pass7">
+          <div class="plan-price">$9 USDC</div>
+          <div class="plan-term">7-Day Pass</div>
+        </button>
+        <button type="button" class="plan-tile modal-plan featured selected" data-plan="pro30">
+          <div class="plan-price">$25 USDC</div>
+          <div class="plan-term">30-Day Pro</div>
+        </button>
+      </div>
+
+      <div class="seg" style="margin-bottom:10px" role="group" aria-label="Payment network">
+        <button type="button" class="active" data-chain="base">Base USDC</button>
+        <button type="button" data-chain="solana">Solana USDC</button>
+      </div>
+
+      <div style="font-family:var(--mono);font-size:10px;color:var(--muted)" id="chain-hint">
+        Send 9 or 25 USDC on Base (ERC-20 0x8335…2913) to:
+      </div>
+      <div class="addr-box">
+        <span class="addr-text" id="pay-address">0x9FEBfE0faE405d8A150E4734bf65B02565B28D3C</span>
+        <button class="btn ghost sm" type="button" data-action="copy-pay">Copy</button>
+      </div>
+
+      <div class="field">
+        <label for="tx-input">Transaction Hash / Signature</label>
+        <input id="tx-input" type="text" placeholder="0x... (Base) or base58 signature (Solana)">
+      </div>
+      <button class="btn primary" style="width:100%" type="button" id="activate-btn" data-action="activate">Verify On-Chain &amp; Mint Key</button>
+      <div id="activate-msg" class="msg" hidden></div>
+
+      <div id="minted-box" hidden style="margin-top:12px">
+        <div style="font-family:var(--mono);font-size:10px;color:var(--emerald);margin-bottom:4px">YOUR PRO KEY (SAVE THIS)</div>
+        <div class="code-box" id="key-output"></div>
+        <button class="btn ghost sm" type="button" data-action="copy-key">Copy Key</button>
+      </div>
+
+      <div class="divider"></div>
+      <div class="field">
+        <label for="existing-key-input">Already have a key?</label>
+        <input id="existing-key-input" type="text" placeholder="funding_...">
+      </div>
+      <button class="btn ghost" style="width:100%" type="button" data-action="use-key">Unlock Dashboard with Key</button>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const $ = (sel) => document.querySelector(sel);
+      const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+      const STORAGE_KEY = "funding_radar_pro_key";
+      const PAY_CONFIG = {
+        base: {
+          address: "0x9FEBfE0faE405d8A150E4734bf65B02565B28D3C",
+          hint: "Send 9 or 25 USDC on Base (ERC-20 0x833589fC…2913) to:"
+        },
+        solana: {
+          address: "AWLoj1kvKdq5BGWVa4BVhUyyp7RUpwYDBS6sfUdHa8DA",
+          hint: "Send 9 or 25 SPL USDC on Solana (EPjFWdd5…TDt1v) to:"
+        }
+      };
+
+      const state = {
+        key: localStorage.getItem(STORAGE_KEY) || "",
+        dexOnly: false,
+        minOiUsd: 500000,
+        symbol: "",
+        chain: "base",
+        expanded: null,
+        detailCache: new Map(),
+        opportunities: [],
+        timer: null
+      };
+
+      function esc(v) {
+        return String(v ?? "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function fmtUsd(n) {
+        const v = Number(n || 0);
+        if (v >= 1e9) return "$" + (v / 1e9).toFixed(2) + "B";
+        if (v >= 1e6) return "$" + (v / 1e6).toFixed(2) + "M";
+        if (v >= 1e3) return "$" + (v / 1e3).toFixed(1) + "K";
+        return "$" + v.toFixed(0);
+      }
+
+      function fmtApr(n) {
+        const v = Number(n || 0);
+        return (v > 0 ? "+" : "") + v.toFixed(1) + "%";
+      }
+
+      function fmtPrice(p) {
+        const v = Number(p || 0);
+        if (!v) return "";
+        if (v >= 1000) return "$" + v.toLocaleString(undefined, { maximumFractionDigits: 1 });
+        if (v >= 1) return "$" + v.toFixed(3);
+        return "$" + v.toFixed(5);
+      }
+
+      function buildQuery() {
+        const q = new URLSearchParams();
+        if (state.dexOnly) q.set("dexOnly", "true");
+        q.set("minOiUsd", String(state.minOiUsd));
+        if (state.symbol.trim()) q.set("symbol", state.symbol.trim().toUpperCase());
+        return q.toString();
+      }
+
+      function syncProUi() {
+        const hasKey = Boolean(state.key);
+        $("#pro-chip").classList.toggle("on", hasKey);
+        $("#signout-btn").hidden = !hasKey;
+        $("#csv-btn").hidden = !hasKey;
+        $("#alerts-card").hidden = !hasKey;
+        $("#tier-status").textContent = hasKey
+          ? "Pro Active · Top 100 + Full Matrix"
+          : "Free Tier · Top 12 Spreads";
+      }
+
+      function renderVenues(venueHealth) {
+        const el = $("#venues");
+        if (!Array.isArray(venueHealth) || !venueHealth.length) return;
+        el.innerHTML = venueHealth
+          .map(
+            (v) =>
+              `<span class="venue-pill ${v.live ? "live" : ""} ${v.type === "dex" ? "dex" : ""}">` +
+              `<span class="v-dot"></span>` +
+              `<span>${esc(v.label)}</span>` +
+              `<span class="v-tag">${esc(v.type)}</span>` +
+              `<span>${v.live ? v.markets : "offline"}</span>` +
+              `</span>`
+          )
+          .join("");
+      }
+
+      function renderDetailHtml(opp, coinDetail) {
+        const ratesMap = opp.ratesByVenue || coinDetail?.ratesByVenue || null;
+        if (!ratesMap) {
+          return `<div class="detail-box"><div class="detail-head"><span>Loading per-venue breakdown…</span></div></div>`;
+        }
+        const rates = Object.values(ratesMap).sort((a, b) => b.apr - a.apr);
+        const cards = rates
+          .map((r) => {
+            const cls = r.apr >= 0 ? "apr-pos" : "apr-neg";
+            return (
+              `<div class="v-card">` +
+              `<div class="v-card-top"><span>${esc(r.label || r.venue)}</span><span>${esc(r.intervalHours)}h · ${esc(String(r.type || "").toUpperCase())}</span></div>` +
+              `<div class="v-card-apr ${cls}">${fmtApr(r.apr)} APR</div>` +
+              `<div class="v-card-raw">Raw ${(Number(r.rate) * 100).toFixed(4)}% · ${esc(r.takerFeeBps)} bps</div>` +
+              `</div>`
+            );
+          })
+          .join("");
+        const be = opp.breakevenDays != null ? `${opp.breakevenDays}d fee breakeven` : "n/a";
+        return (
+          `<div class="detail-box">` +
+          `<div class="detail-head">` +
+          `<span>${esc(opp.symbol)} Cross-Venue Funding Matrix (${rates.length} live venues)</span>` +
+          `<span>${esc(be)} · HL OI ${fmtUsd(opp.hlOpenInterestUsd)}</span>` +
+          `</div>` +
+          `<div class="venue-grid">${cards}</div>` +
+          `</div>`
+        );
+      }
+
+      function renderTable() {
+        const body = $("#matrix-body");
+        const list = state.opportunities;
+        if (!list.length) {
+          body.innerHTML =
+            `<tr><td colspan="6" class="state-box"><strong>No matching spreads</strong>Try lowering the OI floor or clearing the symbol filter.</td></tr>`;
+          return;
+        }
+        const rows = [];
+        for (const o of list) {
+          const scoreCls = o.arbScore >= 75 ? "hi" : o.arbScore >= 50 ? "mid" : "";
+          const netCls = o.netSpreadApr >= 0 ? "pos" : "neg";
+          const shortCls = o.shortApr >= 0 ? "apr-pos" : "apr-neg";
+          const longCls = o.longApr >= 0 ? "apr-pos" : "apr-neg";
+          rows.push(
+            `<tr class="row-main" data-symbol="${esc(o.symbol)}">` +
+              `<td><div class="sym-cell"><span class="sym-name">${esc(o.symbol)}</span>` +
+              `<span class="sym-sub">${fmtUsd(o.hlOpenInterestUsd)} OI${o.markPrice ? " · " + fmtPrice(o.markPrice) : ""}</span></div></td>` +
+              `<td><div class="leg"><span class="leg-venue"><span class="leg-badge short">Short</span>${esc(o.shortVenueLabel)}</span>` +
+              `<span class="leg-apr ${shortCls}">${fmtApr(o.shortApr)} (${esc(o.shortIntervalHours)}h)</span></div></td>` +
+              `<td><div class="leg"><span class="leg-venue"><span class="leg-badge long">Long</span>${esc(o.longVenueLabel)}</span>` +
+              `<span class="leg-apr ${longCls}">${fmtApr(o.longApr)} (${esc(o.longIntervalHours)}h)</span></div></td>` +
+              `<td class="num"><span class="spread-gross">${o.grossSpreadApr.toFixed(1)}%</span>` +
+              `<span class="sub-metric">gross/yr</span></td>` +
+              `<td class="num"><span class="spread-net ${netCls}">${o.netSpreadApr.toFixed(1)}%</span>` +
+              `<span class="sub-metric">${o.breakevenDays != null ? o.breakevenDays + "d b/e" : "7d net"}</span></td>` +
+              `<td class="num"><span class="score-pill ${scoreCls}">${o.arbScore}</span>` +
+              `<span class="sub-metric">${o.venuesCount} venues</span></td>` +
+            `</tr>`
+          );
+          if (state.expanded === o.symbol) {
+            const cached = state.detailCache.get(o.symbol);
+            rows.push(
+              `<tr class="row-detail"><td colspan="6">${renderDetailHtml(o, cached)}</td></tr>`
+            );
+          }
+        }
+        body.innerHTML = rows.join("");
+      }
+
+      async function loadCoinDetail(symbol) {
+        if (state.detailCache.has(symbol)) return;
+        try {
+          const res = await fetch("/mcp", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: { name: "get_symbol_funding_rates", arguments: { symbol } }
+            })
+          });
+          const data = await res.json();
+          const sc = data?.result?.structuredContent;
+          if (sc && sc.ratesByVenue) {
+            state.detailCache.set(symbol, sc);
+            if (state.expanded === symbol) renderTable();
+          }
+        } catch {
+          /* non-fatal */
+        }
+      }
+
+      async function load() {
+        const qs = buildQuery();
+        const endpoint = state.key ? `/api/pro/opportunities?${qs}` : `/api/opportunities?${qs}`;
+        const headers = state.key ? { authorization: `Bearer ${state.key}` } : {};
+        $("#feed-status").textContent = "Refreshing live venue feeds…";
+        try {
+          let res = await fetch(endpoint, { headers });
+          if (res.status === 401 && state.key) {
+            state.key = "";
+            localStorage.removeItem(STORAGE_KEY);
+            syncProUi();
+            res = await fetch(`/api/opportunities?${qs}`);
+          }
+          const data = await res.json();
+          if (!res.ok || !data.ok) {
+            throw new Error(data.message || `HTTP ${res.status}`);
+          }
+          state.opportunities = data.opportunities || [];
+          const st = data.stats || {};
+          $("#kpi-top-apr").textContent = st.topSpreadApr ? `${Number(st.topSpreadApr).toFixed(1)}%` : "0.0%";
+          $("#kpi-top-sym").textContent = st.topSymbol || "—";
+          $("#kpi-liquid-pairs").textContent = String(state.dexOnly ? st.liquidDexPairs ?? 0 : st.liquidPairs ?? 0);
+          $("#kpi-venues").textContent = `${st.venuesLive || 0} / ${st.venuesConfigured || 8}`;
+          $("#live-count").textContent = `${st.venuesLive || 0} VENUES LIVE`;
+          renderVenues(data.venueHealth);
+          const ts = data.fetchedAt ? new Date(data.fetchedAt).toLocaleTimeString() : "now";
+          $("#feed-status").textContent = `Showing ${data.count} of ${data.totalMatched} matched · Updated ${ts}`;
+          renderTable();
+        } catch (err) {
+          $("#feed-status").textContent = `Feed error: ${err.message}`;
+          $("#matrix-body").innerHTML =
+            `<tr><td colspan="6" class="state-box"><strong>Could not load live spreads</strong>${esc(err.message)}</td></tr>`;
+        }
+      }
+
+      function openModal(planId) {
+        if (planId) {
+          $$(".modal-plan").forEach((el) => el.classList.toggle("selected", el.dataset.plan === planId));
+        }
+        $("#modal").hidden = false;
+      }
+      function closeModal() {
+        $("#modal").hidden = true;
+      }
+      function setChain(chain) {
+        state.chain = chain === "solana" ? "solana" : "base";
+        $$("[data-chain]").forEach((el) => el.classList.toggle("active", el.dataset.chain === state.chain));
+        $("#pay-address").textContent = PAY_CONFIG[state.chain].address;
+        $("#chain-hint").textContent = PAY_CONFIG[state.chain].hint;
+      }
+
+      async function copyText(text) {
+        try {
+          await navigator.clipboard.writeText(text);
+        } catch {
+          /* ignore clipboard errors */
+        }
+      }
+
+      function showMsg(el, text, isOk) {
+        el.textContent = text;
+        el.className = `msg ${isOk ? "ok" : "err"}`;
+        el.hidden = false;
+      }
+
+      async function activate() {
+        const txHash = ($("#tx-input").value || "").trim();
+        const msg = $("#activate-msg");
+        const btn = $("#activate-btn");
+        if (!txHash) {
+          showMsg(msg, "Paste your Base tx hash (0x...) or Solana signature first.", false);
+          return;
+        }
+        btn.disabled = true;
+        msg.hidden = true;
+        try {
+          const res = await fetch("/api/activate", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ chain: state.chain, txHash })
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) {
+            showMsg(msg, data.message || "Verification failed.", false);
+            return;
+          }
+          state.key = data.apiKey;
+          localStorage.setItem(STORAGE_KEY, data.apiKey);
+          $("#key-output").textContent = data.apiKey;
+          $("#minted-box").hidden = false;
+          showMsg(msg, `Unlocked ${data.plan} (${data.amountUsdc} USDC verified on ${data.chain}).`, true);
+          syncProUi();
+          load();
+          loadAlertsConfig();
+        } catch (err) {
+          showMsg(msg, `Activation request failed: ${err.message}`, false);
+        } finally {
+          btn.disabled = false;
+        }
+      }
+
+      function useExistingKey() {
+        const k = ($("#existing-key-input").value || "").trim();
+        const msg = $("#activate-msg");
+        if (!k.startsWith("funding_")) {
+          showMsg(msg, "Key must start with funding_...", false);
+          return;
+        }
+        state.key = k;
+        localStorage.setItem(STORAGE_KEY, k);
+        syncProUi();
+        closeModal();
+        load();
+        loadAlertsConfig();
+      }
+
+      function signOut() {
+        state.key = "";
+        localStorage.removeItem(STORAGE_KEY);
+        syncProUi();
+        load();
+      }
+
+      async function downloadCsv() {
+        if (!state.key) return openModal();
+        try {
+          const res = await fetch(`/api/pro/opportunities?${buildQuery()}&format=csv`, {
+            headers: { authorization: `Bearer ${state.key}` }
+          });
+          if (!res.ok) return;
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "funding-radar-opportunities.csv";
+          a.click();
+          URL.revokeObjectURL(url);
+        } catch {
+          /* ignore */
+        }
+      }
+
+      async function loadAlertsConfig() {
+        if (!state.key) return;
+        try {
+          const res = await fetch("/api/pro/alerts", {
+            headers: { authorization: `Bearer ${state.key}` }
+          });
+          const data = await res.json();
+          if (res.ok && data.alert) {
+            $("#alert-discord").value = data.alert.discordWebhookUrl || "";
+            $("#alert-tg").value = data.alert.telegramChatId || "";
+            $("#alert-apr").value = data.alert.minApr ?? 40;
+            $("#alert-oi").value = data.alert.minOiUsd ?? 500000;
+            $("#alert-symbol").value = data.alert.symbol || "";
+            $("#alert-dex").checked = Boolean(data.alert.dexOnly);
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+
+      async function saveAlerts(ev) {
+        ev.preventDefault();
+        const msg = $("#alert-msg");
+        const payload = {
+          discordWebhookUrl: $("#alert-discord").value.trim(),
+          telegramChatId: $("#alert-tg").value.trim(),
+          minApr: Number($("#alert-apr").value || 40),
+          minOiUsd: Number($("#alert-oi").value || 500000),
+          symbol: $("#alert-symbol").value.trim().toUpperCase(),
+          dexOnly: $("#alert-dex").checked,
+          enabled: true
+        };
+        try {
+          const res = await fetch("/api/pro/alerts", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${state.key}`
+            },
+            body: JSON.stringify(payload)
+          });
+          const data = await res.json();
+          showMsg(msg, data.ok ? "Alert subscription saved (5-min cron active)." : data.message || "Save failed.", Boolean(data.ok));
+        } catch (err) {
+          showMsg(msg, `Error: ${err.message}`, false);
+        }
+      }
+
+      async function sendTestAlert() {
+        const msg = $("#alert-msg");
+        try {
+          const res = await fetch("/api/pro/alerts/test", {
+            method: "POST",
+            headers: { authorization: `Bearer ${state.key}` }
+          });
+          const data = await res.json();
+          showMsg(
+            msg,
+            data.delivered ? "Test alert delivered!" : data.message || "Delivery failed (check webhook/bot).",
+            Boolean(data.delivered)
+          );
+        } catch (err) {
+          showMsg(msg, `Test failed: ${err.message}`, false);
+        }
+      }
+
+      async function deleteAlerts() {
+        const msg = $("#alert-msg");
+        try {
+          const res = await fetch("/api/pro/alerts", {
+            method: "DELETE",
+            headers: { authorization: `Bearer ${state.key}` }
+          });
+          const data = await res.json();
+          if (data.ok) {
+            $("#alert-discord").value = "";
+            $("#alert-tg").value = "";
+            $("#alert-symbol").value = "";
+            showMsg(msg, "Alert subscription deleted.", true);
+          }
+        } catch (err) {
+          showMsg(msg, `Delete failed: ${err.message}`, false);
+        }
+      }
+
+      document.addEventListener("click", (ev) => {
+        const modeBtn = ev.target.closest("[data-mode]");
+        if (modeBtn) {
+          state.dexOnly = modeBtn.dataset.mode === "dex";
+          $$("[data-mode]").forEach((b) => b.classList.toggle("active", b === modeBtn));
+          load();
+          return;
+        }
+        const oiBtn = ev.target.closest("[data-oi]");
+        if (oiBtn) {
+          state.minOiUsd = Number(oiBtn.dataset.oi || 0);
+          $$("[data-oi]").forEach((b) => b.classList.toggle("active", b === oiBtn));
+          load();
+          return;
+        }
+        const chainBtn = ev.target.closest("[data-chain]");
+        if (chainBtn) {
+          setChain(chainBtn.dataset.chain);
+          return;
+        }
+        const planBtn = ev.target.closest("[data-plan]");
+        if (planBtn) {
+          $$(".modal-plan").forEach((b) => b.classList.toggle("selected", b === planBtn));
+          return;
+        }
+        const actionBtn = ev.target.closest("[data-action]");
+        if (actionBtn) {
+          const act = actionBtn.dataset.action;
+          if (act === "open-pro") openModal(actionBtn.dataset.planPick);
+          else if (act === "close-modal") closeModal();
+          else if (act === "refresh") load();
+          else if (act === "activate") activate();
+          else if (act === "use-key") useExistingKey();
+          else if (act === "signout") signOut();
+          else if (act === "download-csv") downloadCsv();
+          else if (act === "test-alert") sendTestAlert();
+          else if (act === "delete-alert") deleteAlerts();
+          else if (act === "copy") copyText(actionBtn.dataset.copy || "");
+          else if (act === "copy-pay") copyText(PAY_CONFIG[state.chain].address);
+          else if (act === "copy-key") copyText($("#key-output").textContent || "");
+          return;
+        }
+        const row = ev.target.closest("tr.row-main");
+        if (row && row.dataset.symbol) {
+          const sym = row.dataset.symbol;
+          state.expanded = state.expanded === sym ? null : sym;
+          renderTable();
+          const opp = state.opportunities.find((x) => x.symbol === sym);
+          if (state.expanded === sym && opp && !opp.ratesByVenue) {
+            loadCoinDetail(sym);
+          }
+        }
+      });
+
+      let searchTimer;
+      $("#symbol-search")?.addEventListener("input", (ev) => {
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(() => {
+          state.symbol = ev.target.value || "";
+          load();
+        }, 280);
+      });
+      $("#alerts-form")?.addEventListener("submit", saveAlerts);
+      $("#modal")?.addEventListener("click", (ev) => {
+        if (ev.target === $("#modal")) closeModal();
+      });
+      document.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape" && !$("#modal").hidden) closeModal();
+      });
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") load();
+      });
+
+      syncProUi();
+      load();
+      if (state.key) loadAlertsConfig();
+      state.timer = setInterval(() => {
+        if (document.visibilityState === "visible") load();
+      }, 30000);
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+{
+  "name": "funding-radar",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "FundingRadar — Cross-venue perp funding rate & basis arbitrage radar API, free MCP server, dark quant dashboard, and real-time Discord/Telegram push alerts. Zero runtime dependencies.",
+  "license": "MIT",
+  "bin": {
+    "funding-radar-mcp": "./bin/funding-radar-mcp.mjs"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/build.mjs && NODE_OPTIONS=\"--no-network-family-autoselection --dns-result-order=ipv4first\" node --test test/funding-radar.test.mjs",
+    "preview": "node scripts/serve.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
