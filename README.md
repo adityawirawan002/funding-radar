@@ -2,6 +2,8 @@
 
 [![funding-radar MCP server](https://glama.ai/mcp/servers/adityawirawan002/funding-radar/badges/score.svg)](https://glama.ai/mcp/servers/adityawirawan002/funding-radar)
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-adityawirawan002-funding-radar-8451d7ac/badge.svg)](https://www.tensorblock.co/mcp/servers/github-adityawirawan002-funding-radar-8451d7ac)
+
 **Cross-venue perpetual futures funding rate & basis arbitrage radar, real-time Discord/Telegram push alerts, and free MCP server (v1.0.0).**
 
 Live target: **https://funding.monis.dpdns.org**
