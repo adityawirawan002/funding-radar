@@ -1,5 +1,9 @@
 # FundingRadar
 
+> **Official MCP Registry:** [`org.dpdns.monis/funding-radar`](https://registry.modelcontextprotocol.io/v0.1/servers/org.dpdns.monis%2Ffunding-radar/versions/latest) · **Remote MCP (Streamable HTTP):** `https://funding.monis.dpdns.org/mcp` · **Glama:** [Connector](https://glama.ai/mcp/connectors/io.github.adityawirawan002/funding-radar)
+> **Quick Install (stdio):** `npx -y moni-funding-radar-mcp`
+> **1-Click Execution:** Need to bridge USDC to Arbitrum or buy spot ETH/SOL hedges? Route non-custodially via [AgentRoute](https://route.monis.dpdns.org/?mode=bridge&fromChain=base&toChain=arbitrum&tokenIn=USDC&amount=500&src=funding-gh) (`org.dpdns.monis/agentroute`).
+
 [![funding-radar MCP server](https://glama.ai/mcp/servers/adityawirawan002/funding-radar/badges/score.svg)](https://glama.ai/mcp/servers/adityawirawan002/funding-radar)
 
 **Cross-venue perpetual futures funding rate & basis arbitrage radar, real-time Discord/Telegram push alerts, and free MCP server (v1.0.0).**
