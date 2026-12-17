@@ -106,12 +106,29 @@ const PAY_BASE = "0x9FEBfE0faE405d8A150E4734bf65B02565B28D3C";
 const USDC_SOL = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const PAY_SOL = "AWLoj1kvKdq5BGWVa4BVhUyyp7RUpwYDBS6sfUdHa8DA";
 
+const X402_FACILITATOR_URL = "https://facilitator.payai.network";
+const X402_FALLBACK_FEE_PAYER = "CjNFTjvBhbJJd2B5ePPMHRLx1ELZpa8dwQgGL727eKww";
+const X402_BASE_NETWORK_V2 = "eip155:8453";
+const X402_BASE_NETWORK_V1 = "base";
+const X402_SOL_NETWORK_V2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+const X402_SOL_NETWORK_V1 = "solana";
+const X402_BASE_ASSET_EXTRA = Object.freeze({ name: "USD Coin", version: "2" });
+const X402_MAX_TIMEOUT_SECONDS = 120;
+const X402_FEE_PAYER_TTL_MS = 5 * 60 * 1000;
+const X402_PRICE_ATOMIC = "10000";
+const X402_PRICE_USD = 0.01;
+const X402_RESOURCE_PATH = "/api/x402/funding";
+const X402_REPLAY_TTL_SECONDS = 7 * 24 * 60 * 60;
+const X402_PRODUCT_DESCRIPTION =
+  "FundingRadar Pro 7-venue perpetual funding & basis arbitrage dataset: all venues/symbols, full funding rate matrix, net APR spreads, fee model and open interest.";
+
 const BASE_RPCS = [
   "https://base.publicnode.com",
   "https://mainnet.base.org",
   "https://base.llamarpc.com"
 ];
 const SOL_RPCS = [
+  "https://api.mainnet-beta.solana.com",
   "https://solana-rpc.publicnode.com",
   "https://solana.api.pocket.network"
 ];
@@ -124,6 +141,11 @@ const PRO_RAW = 25_000_000n; // 25 USDC
 const PASS_DAYS = 7;
 const PRO_DAYS = 30;
 const TX_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
+const CHECKOUT_TTL_SECONDS = 1800; // 30 minutes
+const CHECKOUT_MIN_TS_SKEW_SECONDS = 15;
+const CHECKOUT_MAX_TS_GRACE_SECONDS = 300;
+const BASE_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+const SOLANA_ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const HOLDING_DAYS_FOR_NET_APR = 7;
 const MAX_SANE_ABS_APR = 50_000;
 
@@ -149,7 +171,8 @@ const PLANS = [
 const CORS = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET,POST,DELETE,OPTIONS",
-  "access-control-allow-headers": "content-type,authorization,mcp-protocol-version",
+  "access-control-allow-headers": "content-type,authorization,mcp-protocol-version,PAYMENT-SIGNATURE,X-PAYMENT",
+  "access-control-expose-headers": "PAYMENT-REQUIRED,PAYMENT-RESPONSE,X-PAYMENT-RESPONSE",
   "access-control-max-age": "86400"
 };
 
@@ -206,6 +229,49 @@ function formatUsdcRaw(raw) {
   return (Number(raw) / 10 ** USDC_DECIMALS).toFixed(2);
 }
 
+function formatMicrosToUsdc(micros) {
+  const n = typeof micros === "bigint" ? micros : BigInt(micros);
+  const neg = n < 0n;
+  const abs = neg ? -n : n;
+  const whole = abs / 1_000_000n;
+  const frac = (abs % 1_000_000n).toString().padStart(6, "0");
+  return `${neg ? "-" : ""}${whole.toString()}.${frac}`;
+}
+
+function randomHex(byteLength = 8) {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function randomMicroSuffix() {
+  const buf = new Uint32Array(1);
+  const range = 9999;
+  const limit = 0x100000000 - (0x100000000 % range);
+  while (true) {
+    crypto.getRandomValues(buf);
+    if (buf[0] < limit) return (buf[0] % range) + 1; // 1..9999 ($0.000001..$0.009999)
+  }
+}
+
+function resolvePlan(planInput) {
+  const raw =
+    planInput === undefined || planInput === null ? "" : String(planInput).trim().toLowerCase();
+  if (!raw || raw === "pass7" || raw === "pass") return PLANS[0];
+  if (raw === "pro30" || raw === "pro") return PLANS[1];
+  return null;
+}
+
+function getCheckoutSecret(env) {
+  const s = env?.PRO_HMAC_SECRET || env?.SIGNING_SECRET || "";
+  return typeof s === "string" ? s.trim() : "";
+}
+
+function getApiKeySecret(env) {
+  const s = env?.SIGNING_SECRET || env?.PRO_HMAC_SECRET || "";
+  return typeof s === "string" ? s.trim() : "";
+}
+
 function b64urlEncode(bytes) {
   const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   let binary = "";
@@ -240,6 +306,22 @@ async function hmacSha256(secret, message) {
   return new Uint8Array(signature);
 }
 
+async function hmacSha256Verify(secret, message, signatureBytes) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["verify"]
+  );
+  return crypto.subtle.verify(
+    "HMAC",
+    key,
+    signatureBytes,
+    new TextEncoder().encode(message)
+  );
+}
+
 async function sha256Hex(message) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(message));
   return Array.from(new Uint8Array(digest))
@@ -252,9 +334,16 @@ async function sha256Hex(message) {
 /* ------------------------------------------------------------------ */
 
 const memoryKv = new Map();
+const x402ReplayStore = new Map();
+let x402FeePayerCache = { value: null, expiresAt: 0 };
 
 export function __resetMemoryStore() {
   memoryKv.clear();
+  x402ReplayStore.clear();
+}
+
+export function resetX402FeePayerCache() {
+  x402FeePayerCache = { value: null, expiresAt: 0 };
 }
 
 function isKvBound(env) {
@@ -397,8 +486,9 @@ async function fetchJson(url, options = {}) {
   const controller = new AbortController();
   const timeoutMs = options.timeoutMs ?? 6500;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const doFetch = options.fetchImpl || globalThis.fetch;
   try {
-    const res = await globalThis.fetch(url, {
+    const res = await doFetch(url, {
       method: options.method || "GET",
       headers: {
         accept: "application/json",
@@ -419,12 +509,13 @@ async function fetchJson(url, options = {}) {
   }
 }
 
-async function rpcRaw(url, method, params) {
+async function rpcRaw(url, method, params, fetchImpl) {
   const payload = await fetchJson(url, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    timeoutMs: 9000
+    timeoutMs: 9000,
+    fetchImpl
   });
   if (payload?.error) {
     throw new Error(payload.error.message || `RPC error ${payload.error.code}`);
@@ -432,11 +523,11 @@ async function rpcRaw(url, method, params) {
   return payload?.result ?? null;
 }
 
-async function rpcFirst(urls, method, params) {
+async function rpcFirst(urls, method, params, fetchImpl) {
   let lastError;
   for (const url of urls) {
     try {
-      return await rpcRaw(url, method, params);
+      return await rpcRaw(url, method, params, fetchImpl);
     } catch (error) {
       lastError = error;
     }
@@ -503,7 +594,8 @@ async function authenticate(request, env) {
         "Pro key required. Send Authorization: Bearer funding_... or activate a pass at POST /api/activate."
     };
   }
-  if (!env.SIGNING_SECRET) {
+  const secret = getApiKeySecret(env);
+  if (!secret) {
     return {
       ok: false,
       status: 503,
@@ -511,7 +603,7 @@ async function authenticate(request, env) {
       message: "Pro authentication is not configured on this deployment."
     };
   }
-  const result = await verifyKey(match[1], env.SIGNING_SECRET);
+  const result = await verifyKey(match[1], secret);
   if (!result.ok) {
     return {
       ok: false,
@@ -524,6 +616,92 @@ async function authenticate(request, env) {
     };
   }
   return { ok: true, payload: result.payload, key: match[1] };
+}
+
+/* ------------------------------------------------------------------ */
+/* Stateless HMAC-SHA256 Signed Checkout Intents (0 KV writes)         */
+/* ------------------------------------------------------------------ */
+
+export async function signCheckoutToken(payload, secret) {
+  if (!secret) throw new Error("Checkout signing secret is not configured");
+  const body = b64urlEncode(new TextEncoder().encode(JSON.stringify(payload)));
+  const sig = b64urlEncode(await hmacSha256(secret, body));
+  return `${body}.${sig}`;
+}
+
+export async function verifyCheckoutToken(token, secret, now = nowSec()) {
+  if (!secret || typeof token !== "string") {
+    return { ok: false, reason: "invalid" };
+  }
+  const dot = token.indexOf(".");
+  if (dot <= 0 || dot !== token.lastIndexOf(".")) {
+    return { ok: false, reason: "malformed" };
+  }
+  const body = token.slice(0, dot);
+  const sigText = token.slice(dot + 1);
+  if (!body || !sigText) {
+    return { ok: false, reason: "malformed" };
+  }
+  let sigBytes;
+  try {
+    sigBytes = b64urlDecode(sigText);
+  } catch {
+    return { ok: false, reason: "malformed" };
+  }
+  let valid = false;
+  try {
+    valid = await hmacSha256Verify(secret, body, sigBytes);
+  } catch {
+    return { ok: false, reason: "invalid_signature" };
+  }
+  if (!valid) {
+    return { ok: false, reason: "invalid_signature" };
+  }
+  let payload;
+  try {
+    payload = JSON.parse(new TextDecoder().decode(b64urlDecode(body)));
+  } catch {
+    return { ok: false, reason: "malformed" };
+  }
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    payload.v !== 1 ||
+    typeof payload.id !== "string" ||
+    !payload.id.startsWith("pi_") ||
+    (payload.chain !== "base" && payload.chain !== "solana") ||
+    typeof payload.plan !== "string" ||
+    !Number.isSafeInteger(payload.exactAmountMicros) ||
+    typeof payload.iat !== "number" ||
+    !Number.isFinite(payload.iat) ||
+    typeof payload.exp !== "number" ||
+    !Number.isFinite(payload.exp) ||
+    typeof payload.n !== "string" ||
+    !payload.n
+  ) {
+    return { ok: false, reason: "malformed" };
+  }
+  const planObj = resolvePlan(payload.plan);
+  if (!planObj || planObj.id !== payload.plan) {
+    return { ok: false, reason: "malformed" };
+  }
+  const baseMicros = Number(planObj.raw);
+  if (payload.exactAmountMicros <= baseMicros || payload.exactAmountMicros > baseMicros + 9999) {
+    return { ok: false, reason: "malformed" };
+  }
+  if (payload.payerAddress !== null && payload.payerAddress !== undefined) {
+    if (typeof payload.payerAddress !== "string") return { ok: false, reason: "malformed" };
+    if (payload.chain === "base" && !BASE_ADDRESS_RE.test(payload.payerAddress)) {
+      return { ok: false, reason: "malformed" };
+    }
+    if (payload.chain === "solana" && !SOLANA_ADDRESS_RE.test(payload.payerAddress)) {
+      return { ok: false, reason: "malformed" };
+    }
+  }
+  if (now > payload.exp) {
+    return { ok: false, reason: "expired", payload };
+  }
+  return { ok: true, payload, plan: planObj };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1207,7 +1385,17 @@ function paymentFail(status, code, message, details) {
   return { ok: false, status, code, message, details };
 }
 
-export async function verifyBasePayment(txHash, { now = nowSec() } = {}) {
+export async function verifyBasePayment(
+  txHash,
+  {
+    exactAmountMicros = null,
+    minTimestamp = null,
+    maxTimestamp = null,
+    payerAddress = null,
+    now = nowSec(),
+    fetchImpl = null
+  } = {}
+) {
   if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
     return paymentFail(
       400,
@@ -1218,7 +1406,7 @@ export async function verifyBasePayment(txHash, { now = nowSec() } = {}) {
 
   let receipt;
   try {
-    receipt = await rpcFirst(BASE_RPCS, "eth_getTransactionReceipt", [txHash]);
+    receipt = await rpcFirst(BASE_RPCS, "eth_getTransactionReceipt", [txHash], fetchImpl);
   } catch {
     return paymentFail(
       502,
@@ -1233,16 +1421,27 @@ export async function verifyBasePayment(txHash, { now = nowSec() } = {}) {
     return paymentFail(422, "tx_failed", "This transaction reverted on-chain.");
   }
 
+  const expectedPayer = payerAddress ? String(payerAddress).trim().toLowerCase() : null;
   let total = 0n;
+  let matchedPayerTotal = 0n;
+  const senders = new Set();
   for (const log of Array.isArray(receipt.logs) ? receipt.logs : []) {
     if (String(log.address || "").toLowerCase() !== USDC_BASE.toLowerCase()) continue;
     const topics = Array.isArray(log.topics) ? log.topics : [];
     if (String(topics[0] || "").toLowerCase() !== TRANSFER_TOPIC) continue;
     if (topics.length < 3) continue;
+    const from = `0x${String(topics[1]).slice(-40).toLowerCase()}`;
     const to = `0x${String(topics[2]).slice(-40).toLowerCase()}`;
     if (to !== PAY_BASE.toLowerCase()) continue;
     try {
-      total += BigInt(log.data || "0x0");
+      const val = BigInt(log.data || "0x0");
+      if (val > 0n) {
+        total += val;
+        senders.add(from);
+        if (expectedPayer && from === expectedPayer) {
+          matchedPayerTotal += val;
+        }
+      }
     } catch {
       /* ignore malformed log */
     }
@@ -1255,7 +1454,22 @@ export async function verifyBasePayment(txHash, { now = nowSec() } = {}) {
       "No USDC Transfer to the FundingRadar Base payTo address was found in this transaction."
     );
   }
-  if (total < MIN_PASS_RAW) {
+  if (exactAmountMicros !== null && exactAmountMicros !== undefined) {
+    const expected = BigInt(exactAmountMicros);
+    if (total !== expected) {
+      return paymentFail(
+        422,
+        "exact_amount_mismatch",
+        `Received ${formatMicrosToUsdc(total)} USDC; expected exact checkout amount ${formatMicrosToUsdc(expected)} USDC.`,
+        {
+          amountMicros: total.toString(),
+          expectedAmountMicros: expected.toString(),
+          amountUsdc: formatMicrosToUsdc(total),
+          expectedAmountUsdc: formatMicrosToUsdc(expected)
+        }
+      );
+    }
+  } else if (total < MIN_PASS_RAW) {
     return paymentFail(
       402,
       "insufficient_amount",
@@ -1264,27 +1478,66 @@ export async function verifyBasePayment(txHash, { now = nowSec() } = {}) {
     );
   }
 
+  if (expectedPayer && matchedPayerTotal !== total) {
+    return paymentFail(
+      422,
+      "payer_mismatch",
+      "Base USDC sender does not match the checkout payerAddress.",
+      { expectedPayer, observedSenders: Array.from(senders) }
+    );
+  }
+
+  const requireTimestamp =
+    (minTimestamp !== null && minTimestamp !== undefined) ||
+    (maxTimestamp !== null && maxTimestamp !== undefined);
   let timestamp = 0;
   try {
-    const block = await rpcFirst(BASE_RPCS, "eth_getBlockByNumber", [
-      receipt.blockNumber,
-      false
-    ]);
+    const block = await rpcFirst(
+      BASE_RPCS,
+      "eth_getBlockByNumber",
+      [receipt.blockNumber, false],
+      fetchImpl
+    );
     if (block?.timestamp) timestamp = Number(BigInt(block.timestamp));
   } catch {
-    /* timestamp is optional */
+    timestamp = 0;
+  }
+  if (requireTimestamp && !timestamp) {
+    return paymentFail(
+      502,
+      "block_timestamp_unavailable",
+      "Could not verify Base block timestamp for checkout window. Try again shortly."
+    );
   }
   if (timestamp) {
-    const age = now - timestamp;
-    if (age > TX_MAX_AGE_SECONDS) {
+    if (minTimestamp !== null && minTimestamp !== undefined && timestamp < minTimestamp) {
       return paymentFail(
         422,
-        "tx_too_old",
-        "This transaction is older than 30 days and cannot activate a new pass."
+        "tx_predates_checkout",
+        "Transaction predates this checkout session. Generate a checkout first, then send USDC.",
+        { timestamp, minTimestamp }
       );
     }
-    if (age < -300) {
-      return paymentFail(422, "tx_in_future", "Transaction timestamp is in the future.");
+    if (maxTimestamp !== null && maxTimestamp !== undefined && timestamp > maxTimestamp) {
+      return paymentFail(
+        422,
+        "tx_after_checkout_expiry",
+        "Transaction occurred after this checkout session expired.",
+        { timestamp, maxTimestamp }
+      );
+    }
+    if (!requireTimestamp) {
+      const age = now - timestamp;
+      if (age > TX_MAX_AGE_SECONDS) {
+        return paymentFail(
+          422,
+          "tx_too_old",
+          "This transaction is older than 30 days and cannot activate a new pass."
+        );
+      }
+      if (age < -300) {
+        return paymentFail(422, "tx_in_future", "Transaction timestamp is in the future.");
+      }
     }
   }
 
@@ -1294,12 +1547,24 @@ export async function verifyBasePayment(txHash, { now = nowSec() } = {}) {
     txHash: txHash.toLowerCase(),
     amountUsdc: Number(total) / 10 ** USDC_DECIMALS,
     amountRaw: total.toString(),
+    amountMicros: Number(total),
+    payerAddress: expectedPayer || Array.from(senders)[0] || null,
     blockNumber: receipt.blockNumber,
     timestamp: timestamp || null
   };
 }
 
-export async function verifySolanaPayment(signature, { now = nowSec() } = {}) {
+export async function verifySolanaPayment(
+  signature,
+  {
+    exactAmountMicros = null,
+    minTimestamp = null,
+    maxTimestamp = null,
+    payerAddress = null,
+    now = nowSec(),
+    fetchImpl = null
+  } = {}
+) {
   if (!/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(signature)) {
     return paymentFail(
       400,
@@ -1310,14 +1575,19 @@ export async function verifySolanaPayment(signature, { now = nowSec() } = {}) {
 
   let tx;
   try {
-    tx = await rpcFirst(SOL_RPCS, "getTransaction", [
-      signature,
-      {
-        encoding: "jsonParsed",
-        maxSupportedTransactionVersion: 0,
-        commitment: "confirmed"
-      }
-    ]);
+    tx = await rpcFirst(
+      SOL_RPCS,
+      "getTransaction",
+      [
+        signature,
+        {
+          encoding: "jsonParsed",
+          maxSupportedTransactionVersion: 0,
+          commitment: "confirmed"
+        }
+      ],
+      fetchImpl
+    );
   } catch {
     return paymentFail(
       502,
@@ -1334,18 +1604,22 @@ export async function verifySolanaPayment(signature, { now = nowSec() } = {}) {
 
   const pre = Array.isArray(tx.meta?.preTokenBalances) ? tx.meta.preTokenBalances : [];
   const post = Array.isArray(tx.meta?.postTokenBalances) ? tx.meta.postTokenBalances : [];
-  const balanceForPayTo = (balances) =>
-    balances.reduce((sum, balance) => {
-      if (String(balance.mint || "") !== USDC_SOL) return sum;
-      if (String(balance.owner || "") !== PAY_SOL) return sum;
-      try {
-        return sum + BigInt(balance.uiTokenAmount?.amount || "0");
-      } catch {
-        return sum;
-      }
-    }, 0n);
+  const balanceByOwner = (balances) => {
+    const map = new Map();
+    for (const balance of balances) {
+      if (String(balance.mint || "") !== USDC_SOL) continue;
+      const owner = String(balance.owner || "");
+      if (!owner) continue;
+      const rawStr = String(balance.uiTokenAmount?.amount ?? "0").trim();
+      if (!/^\d+$/.test(rawStr)) continue;
+      map.set(owner, (map.get(owner) || 0n) + BigInt(rawStr));
+    }
+    return map;
+  };
 
-  const delta = balanceForPayTo(post) - balanceForPayTo(pre);
+  const preByOwner = balanceByOwner(pre);
+  const postByOwner = balanceByOwner(post);
+  const delta = (postByOwner.get(PAY_SOL) || 0n) - (preByOwner.get(PAY_SOL) || 0n);
   if (delta <= 0n) {
     return paymentFail(
       422,
@@ -1353,7 +1627,22 @@ export async function verifySolanaPayment(signature, { now = nowSec() } = {}) {
       "No positive USDC balance delta to the FundingRadar Solana payTo address was found."
     );
   }
-  if (delta < MIN_PASS_RAW) {
+  if (exactAmountMicros !== null && exactAmountMicros !== undefined) {
+    const expected = BigInt(exactAmountMicros);
+    if (delta !== expected) {
+      return paymentFail(
+        422,
+        "exact_amount_mismatch",
+        `Received ${formatMicrosToUsdc(delta)} USDC; expected exact checkout amount ${formatMicrosToUsdc(expected)} USDC.`,
+        {
+          amountMicros: delta.toString(),
+          expectedAmountMicros: expected.toString(),
+          amountUsdc: formatMicrosToUsdc(delta),
+          expectedAmountUsdc: formatMicrosToUsdc(expected)
+        }
+      );
+    }
+  } else if (delta < MIN_PASS_RAW) {
     return paymentFail(
       402,
       "insufficient_amount",
@@ -1362,18 +1651,80 @@ export async function verifySolanaPayment(signature, { now = nowSec() } = {}) {
     );
   }
 
-  const timestamp = Number(tx.blockTime || 0);
-  if (timestamp) {
-    const age = now - timestamp;
-    if (age > TX_MAX_AGE_SECONDS) {
+  const negativeDeltaOwners = new Set();
+  for (const owner of new Set([...preByOwner.keys(), ...postByOwner.keys()])) {
+    if (owner === PAY_SOL) continue;
+    if ((postByOwner.get(owner) || 0n) - (preByOwner.get(owner) || 0n) < 0n) {
+      negativeDeltaOwners.add(owner);
+    }
+  }
+  const firstKey = tx.transaction?.message?.accountKeys?.[0];
+  const feePayer =
+    typeof firstKey === "string"
+      ? firstKey
+      : firstKey && typeof firstKey.pubkey === "string"
+        ? firstKey.pubkey
+        : null;
+
+  const expectedPayer = payerAddress ? String(payerAddress).trim() : null;
+  if (expectedPayer) {
+    const payerMatched = negativeDeltaOwners.has(expectedPayer) || feePayer === expectedPayer;
+    if (!payerMatched) {
       return paymentFail(
         422,
-        "tx_too_old",
-        "This transaction is older than 30 days and cannot activate a new pass."
+        "payer_mismatch",
+        "Solana transaction payer does not match the checkout payerAddress.",
+        {
+          expectedPayer,
+          feePayer,
+          negativeDeltaOwners: Array.from(negativeDeltaOwners)
+        }
       );
     }
-    if (age < -300) {
-      return paymentFail(422, "tx_in_future", "Transaction timestamp is in the future.");
+  }
+
+  const requireTimestamp =
+    (minTimestamp !== null && minTimestamp !== undefined) ||
+    (maxTimestamp !== null && maxTimestamp !== undefined);
+  const hasBlockTime =
+    typeof tx.blockTime === "number" && Number.isFinite(tx.blockTime) && tx.blockTime > 0;
+  const timestamp = hasBlockTime ? Math.floor(tx.blockTime) : 0;
+  if (requireTimestamp && !hasBlockTime) {
+    return paymentFail(
+      502,
+      "block_timestamp_unavailable",
+      "Solana transaction blockTime is unavailable; cannot verify checkout window."
+    );
+  }
+  if (hasBlockTime) {
+    if (minTimestamp !== null && minTimestamp !== undefined && timestamp < minTimestamp) {
+      return paymentFail(
+        422,
+        "tx_predates_checkout",
+        "Transaction predates this checkout session. Generate a checkout first, then send USDC.",
+        { timestamp, minTimestamp }
+      );
+    }
+    if (maxTimestamp !== null && maxTimestamp !== undefined && timestamp > maxTimestamp) {
+      return paymentFail(
+        422,
+        "tx_after_checkout_expiry",
+        "Transaction occurred after this checkout session expired.",
+        { timestamp, maxTimestamp }
+      );
+    }
+    if (!requireTimestamp) {
+      const age = now - timestamp;
+      if (age > TX_MAX_AGE_SECONDS) {
+        return paymentFail(
+          422,
+          "tx_too_old",
+          "This transaction is older than 30 days and cannot activate a new pass."
+        );
+      }
+      if (age < -300) {
+        return paymentFail(422, "tx_in_future", "Transaction timestamp is in the future.");
+      }
     }
   }
 
@@ -1383,17 +1734,20 @@ export async function verifySolanaPayment(signature, { now = nowSec() } = {}) {
     txHash: signature,
     amountUsdc: Number(delta) / 10 ** USDC_DECIMALS,
     amountRaw: delta.toString(),
+    amountMicros: Number(delta),
+    payerAddress: expectedPayer || Array.from(negativeDeltaOwners)[0] || feePayer || null,
     slot: tx.slot ?? null,
     timestamp: timestamp || null
   };
 }
 
-async function handleActivate(request, env) {
-  if (!env.SIGNING_SECRET) {
+async function handleCheckout(request, env) {
+  const secret = getCheckoutSecret(env);
+  if (!secret) {
     return errorResponse(
       503,
       "signing_not_configured",
-      "Activation is not enabled on this deployment (missing SIGNING_SECRET)."
+      "Checkout is not enabled on this deployment (missing PRO_HMAC_SECRET / SIGNING_SECRET)."
     );
   }
   let body;
@@ -1404,20 +1758,190 @@ async function handleActivate(request, env) {
   }
 
   const chain = String(body.chain || "").trim().toLowerCase();
-  const txHash = String(body.txHash || body.signature || "").trim();
   if (chain !== "base" && chain !== "solana") {
     return errorResponse(400, "invalid_chain", "chain must be 'base' or 'solana'.");
   }
+
+  const planObj = resolvePlan(body.plan);
+  if (!planObj) {
+    return errorResponse(
+      400,
+      "invalid_plan",
+      `plan must be one of: ${PLANS.map((p) => p.id).join(", ")}.`
+    );
+  }
+
+  let cleanPayer = null;
+  if (
+    body.payerAddress !== undefined &&
+    body.payerAddress !== null &&
+    String(body.payerAddress).trim() !== ""
+  ) {
+    const rawPayer = String(body.payerAddress).trim();
+    if (chain === "base") {
+      if (!BASE_ADDRESS_RE.test(rawPayer)) {
+        return errorResponse(
+          400,
+          "invalid_payer_address",
+          "Base payerAddress must be 0x followed by 40 hex characters."
+        );
+      }
+      cleanPayer = rawPayer.toLowerCase();
+    } else {
+      if (!SOLANA_ADDRESS_RE.test(rawPayer)) {
+        return errorResponse(
+          400,
+          "invalid_payer_address",
+          "Solana payerAddress must be a valid base58 address (32–44 characters)."
+        );
+      }
+      cleanPayer = rawPayer;
+    }
+  }
+
+  const now = nowSec();
+  const exp = now + CHECKOUT_TTL_SECONDS;
+  const exactAmountMicros = Number(planObj.raw) + randomMicroSuffix();
+  const exactAmountUsdc = formatMicrosToUsdc(exactAmountMicros);
+  const intentId = `pi_${randomHex(8)}`;
+  const payload = {
+    v: 1,
+    id: intentId,
+    chain,
+    plan: planObj.id,
+    exactAmountMicros,
+    payerAddress: cleanPayer,
+    iat: now,
+    exp,
+    n: randomHex(8)
+  };
+  const checkoutToken = await signCheckoutToken(payload, secret);
+
+  return jsonResponse(
+    {
+      ok: true,
+      checkoutToken,
+      intentId,
+      chain,
+      plan: planObj.id,
+      receiver: chain === "base" ? PAY_BASE : PAY_SOL,
+      usdcContract: chain === "base" ? USDC_BASE : USDC_SOL,
+      exactAmountMicros,
+      exactAmountUsdc,
+      payerAddress: cleanPayer,
+      createdAt: new Date(now * 1000).toISOString(),
+      expiresAt: new Date(exp * 1000).toISOString(),
+      expiresAtUnix: exp
+    },
+    201,
+    { "cache-control": "no-store" }
+  );
+}
+
+async function handleActivate(request, env) {
+  const checkoutSecret = getCheckoutSecret(env);
+  const keySecret = getApiKeySecret(env);
+  if (!checkoutSecret || !keySecret) {
+    return errorResponse(
+      503,
+      "signing_not_configured",
+      "Activation is not enabled on this deployment (missing PRO_HMAC_SECRET / SIGNING_SECRET)."
+    );
+  }
+  let body;
+  try {
+    body = await readJson(request);
+  } catch (error) {
+    return errorResponse(error.status || 400, error.code || "invalid_json", error.message);
+  }
+
+  const checkoutToken = typeof body.checkoutToken === "string" ? body.checkoutToken.trim() : "";
+  if (!checkoutToken) {
+    return errorResponse(
+      400,
+      "checkout_intent_required",
+      "checkoutToken from POST /api/checkout is required. Generate a checkout amount first."
+    );
+  }
+
+  const currentNow = nowSec();
+  const verified = await verifyCheckoutToken(checkoutToken, checkoutSecret, currentNow);
+  if (!verified.ok) {
+    if (verified.reason === "expired") {
+      return errorResponse(
+        410,
+        "intent_expired",
+        "This checkout session has expired. Generate a new checkout via POST /api/checkout."
+      );
+    }
+    return errorResponse(
+      403,
+      "invalid_checkout_token",
+      "Invalid or tampered checkoutToken."
+    );
+  }
+
+  const { payload: intent, plan: planObj } = verified;
+  const chain = intent.chain;
+  const requestedChain = String(body.chain || "").trim().toLowerCase();
+  if (requestedChain && requestedChain !== chain) {
+    return errorResponse(
+      400,
+      "chain_mismatch",
+      `chain '${requestedChain}' does not match checkoutToken chain '${chain}'.`
+    );
+  }
+
+  const txHash = String(body.txHash || body.signature || "").trim();
   if (!txHash) {
     return errorResponse(400, "missing_tx_hash", "Provide the USDC transfer txHash.");
   }
+  if (chain === "base" && !/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+    return errorResponse(
+      400,
+      "invalid_tx_hash",
+      "Base transaction hash must be 0x followed by 64 hex characters."
+    );
+  }
+  if (chain === "solana" && !/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(txHash)) {
+    return errorResponse(
+      400,
+      "invalid_tx_hash",
+      "Solana signature must be base58 and 64–88 characters long."
+    );
+  }
 
+  const replayKey = `tx:${chain}:${txHash.toLowerCase()}`;
+  try {
+    const seenRaw = await kvGet(env, replayKey);
+    if (seenRaw) {
+      return errorResponse(
+        409,
+        "tx_already_used",
+        "This transaction has already been used to activate a FundingRadar key."
+      );
+    }
+  } catch {
+    return errorResponse(
+      503,
+      "replay_store_unavailable",
+      "Replay protection store is temporarily unavailable. Try again shortly."
+    );
+  }
+
+  const verifyOpts = {
+    exactAmountMicros: intent.exactAmountMicros,
+    minTimestamp: intent.iat - CHECKOUT_MIN_TS_SKEW_SECONDS,
+    maxTimestamp: intent.exp + CHECKOUT_MAX_TS_GRACE_SECONDS,
+    payerAddress: intent.payerAddress,
+    now: currentNow
+  };
   let proof;
   try {
     proof =
       chain === "base"
-        ? await verifyBasePayment(txHash)
-        : await verifySolanaPayment(txHash);
+        ? await verifyBasePayment(txHash, verifyOpts)
+        : await verifySolanaPayment(txHash, verifyOpts);
   } catch {
     return errorResponse(
       502,
@@ -1429,67 +1953,8 @@ async function handleActivate(request, env) {
     return errorResponse(proof.status, proof.code, proof.message, proof.details);
   }
 
-  const hasKv = isKvBound(env);
-  const replayKey = `tx:${chain}:${txHash.toLowerCase()}`;
-  if (hasKv) {
-    try {
-      const seenRaw = await env.FUNDING_KV.get(replayKey);
-      if (seenRaw) {
-        let seen = null;
-        try {
-          seen = JSON.parse(seenRaw);
-        } catch {
-          seen = null;
-        }
-        if (seen && typeof seen.apiKey === "string" && Number.isFinite(seen.exp)) {
-          if (seen.exp <= nowSec()) {
-            return errorResponse(
-              409,
-              "tx_already_used",
-              "This transaction's FundingRadar pass has already expired and cannot be reused."
-            );
-          }
-          return jsonResponse(
-            {
-              ok: true,
-              tier: seen.tier,
-              plan: seen.plan,
-              amountUsdc: seen.amountUsdc,
-              chain: seen.chain || chain,
-              txHash: seen.txHash || proof.txHash,
-              apiKey: seen.apiKey,
-              expiresAt: seen.expiresAt || new Date(seen.exp * 1000).toISOString(),
-              expiresInDays: seen.expiresInDays,
-              usage: {
-                authorization: `Bearer ${seen.apiKey}`,
-                endpoints: [
-                  "GET /api/pro/opportunities",
-                  "GET /api/pro/alerts",
-                  "POST /api/pro/alerts",
-                  "POST /mcp"
-                ]
-              },
-              replayProtection: true,
-              replayed: true,
-              note: "Returned existing key for this transaction (idempotent replay protection)."
-            },
-            200,
-            { "cache-control": "no-store" }
-          );
-        }
-        return errorResponse(
-          409,
-          "tx_already_used",
-          "This transaction has already been used to activate a FundingRadar key."
-        );
-      }
-    } catch {
-      /* KV read failed; fall through to stateless minting */
-    }
-  }
-
-  const tier = proof.amountUsdc >= 25 ? "pro" : "pass";
-  const days = tier === "pro" ? PRO_DAYS : PASS_DAYS;
+  const tier = planObj.id === "pro30" ? "pro" : "pass";
+  const days = planObj.days;
   const plan = tier === "pro" ? "$25 / 30 days" : "$9 / 7 days";
   const issuedAt = nowSec();
   const expires = issuedAt + days * 86400;
@@ -1502,31 +1967,37 @@ async function handleActivate(request, env) {
     iat: issuedAt,
     chain,
     tx: txHash.toLowerCase(),
-    amt: amountUsdc
+    amt: amountUsdc,
+    pi: intent.id
   };
-  const apiKey = await signKey(payload, env.SIGNING_SECRET);
+  const apiKey = await signKey(payload, keySecret);
 
-  if (hasKv) {
-    try {
-      await env.FUNDING_KV.put(
-        replayKey,
-        JSON.stringify({
-          at: issuedAt,
-          exp: expires,
-          expiresAt,
-          expiresInDays: days,
-          tier,
-          plan,
-          amountUsdc,
-          chain,
-          txHash: proof.txHash,
-          apiKey
-        }),
-        { expirationTtl: TX_MAX_AGE_SECONDS }
-      );
-    } catch {
-      /* KV optional */
-    }
+  try {
+    await kvPut(
+      env,
+      replayKey,
+      {
+        at: issuedAt,
+        exp: expires,
+        expiresAt,
+        expiresInDays: days,
+        intentId: intent.id,
+        tier,
+        plan,
+        planId: planObj.id,
+        exactAmountMicros: intent.exactAmountMicros,
+        amountUsdc,
+        chain,
+        txHash: proof.txHash
+      },
+      { expirationTtl: TX_MAX_AGE_SECONDS }
+    );
+  } catch {
+    return errorResponse(
+      503,
+      "replay_store_unavailable",
+      "Could not persist replay protection record. Try again shortly."
+    );
   }
 
   return jsonResponse(
@@ -1534,7 +2005,10 @@ async function handleActivate(request, env) {
       ok: true,
       tier,
       plan,
+      planId: planObj.id,
+      intentId: intent.id,
       amountUsdc,
+      exactAmountMicros: intent.exactAmountMicros,
       chain,
       txHash: proof.txHash,
       apiKey,
@@ -1549,7 +2023,7 @@ async function handleActivate(request, env) {
           "POST /mcp"
         ]
       },
-      replayProtection: Boolean(hasKv),
+      replayProtection: true,
       replayed: false,
       note: "Store this key securely. It is stateless and valid until expiry."
     },
@@ -2249,6 +2723,7 @@ async function handleOpportunities(request, env, { pro = false } = {}) {
     response.upgrade = {
       message: "Pro unlocks top 100 spreads, full per-venue APR matrix, CSV export, and 5-minute Discord/Telegram alerts.",
       plans: PLANS,
+      checkoutEndpoint: "POST /api/checkout",
       activateEndpoint: "POST /api/activate"
     };
   }
@@ -2256,6 +2731,619 @@ async function handleOpportunities(request, env, { pro = false } = {}) {
   return jsonResponse(response, 200, {
     "cache-control": pro ? "no-store" : "public, max-age=15"
   });
+}
+
+/* ------------------------------------------------------------------ */
+/* x402 v2+v1 Pay-Per-Call Micro-Payment Endpoint & Discovery         */
+/* ------------------------------------------------------------------ */
+
+function makeSafeFetch(fetchImpl) {
+  if (typeof fetchImpl === "function") {
+    return (...args) => fetchImpl(...args);
+  }
+  return (...args) => globalThis.fetch(...args);
+}
+
+function x402Base64EncodeUtf8(text) {
+  const bytes = new TextEncoder().encode(String(text));
+  let binary = "";
+  const chunk = 0x2000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function x402Base64DecodeUtf8(value) {
+  const binary = atob(String(value || "").trim());
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+function x402Base64Json(obj) {
+  return x402Base64EncodeUtf8(JSON.stringify(obj));
+}
+
+function x402DecodeJsonBase64(raw) {
+  return JSON.parse(x402Base64DecodeUtf8(raw));
+}
+
+async function x402FetchJson(fetchImpl, url, init = {}, timeoutMs = 10000) {
+  const doFetch = makeSafeFetch(fetchImpl);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort("timeout"), timeoutMs);
+  try {
+    const res = await doFetch(url, { ...init, signal: controller.signal });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    return { ok: res.ok, status: res.status, json, text };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function extractX402SolanaFeePayer(supported) {
+  const kinds = Array.isArray(supported?.kinds) ? supported.kinds : [];
+  const v2 = kinds.find(
+    (k) =>
+      k &&
+      k.x402Version === 2 &&
+      k.scheme === "exact" &&
+      k.network === X402_SOL_NETWORK_V2 &&
+      typeof k.extra?.feePayer === "string" &&
+      k.extra.feePayer.trim()
+  );
+  if (v2) return v2.extra.feePayer.trim();
+  const v1 = kinds.find(
+    (k) =>
+      k &&
+      k.x402Version === 1 &&
+      k.scheme === "exact" &&
+      k.network === X402_SOL_NETWORK_V1 &&
+      typeof k.extra?.feePayer === "string" &&
+      k.extra.feePayer.trim()
+  );
+  if (v1) return v1.extra.feePayer.trim();
+  return null;
+}
+
+export async function getX402FeePayer(fetchImpl, options = {}) {
+  const nowMs = options.nowMs ?? Date.now();
+  if (!options.force && x402FeePayerCache.value && x402FeePayerCache.expiresAt > nowMs) {
+    return { feePayer: x402FeePayerCache.value, source: "cache" };
+  }
+  const facilitator = String(options.facilitatorUrl || X402_FACILITATOR_URL).replace(/\/+$/, "");
+  try {
+    const res = await x402FetchJson(
+      fetchImpl,
+      `${facilitator}/supported`,
+      {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          "User-Agent": USER_AGENT
+        }
+      },
+      5000
+    );
+    const feePayer = res.ok ? extractX402SolanaFeePayer(res.json) : null;
+    if (feePayer) {
+      x402FeePayerCache = { value: feePayer, expiresAt: nowMs + X402_FEE_PAYER_TTL_MS };
+      return { feePayer, source: "live" };
+    }
+  } catch {
+    // Fall through to cached or static fallback feePayer.
+  }
+  return {
+    feePayer: x402FeePayerCache.value || X402_FALLBACK_FEE_PAYER,
+    source: x402FeePayerCache.value ? "stale-cache" : "fallback"
+  };
+}
+
+function buildX402Accept(resourceUrl, feePayer, chain, version = 2) {
+  const description = X402_PRODUCT_DESCRIPTION;
+  const atomic = X402_PRICE_ATOMIC;
+  if (chain === "base") {
+    if (version === 1) {
+      return {
+        scheme: "exact",
+        network: X402_BASE_NETWORK_V1,
+        maxAmountRequired: atomic,
+        resource: resourceUrl,
+        description,
+        mimeType: "application/json",
+        payTo: PAY_BASE,
+        maxTimeoutSeconds: X402_MAX_TIMEOUT_SECONDS,
+        asset: USDC_BASE,
+        extra: { ...X402_BASE_ASSET_EXTRA }
+      };
+    }
+    return {
+      scheme: "exact",
+      network: X402_BASE_NETWORK_V2,
+      amount: atomic,
+      asset: USDC_BASE,
+      payTo: PAY_BASE,
+      maxTimeoutSeconds: X402_MAX_TIMEOUT_SECONDS,
+      extra: {
+        ...X402_BASE_ASSET_EXTRA,
+        mimeType: "application/json",
+        resource: resourceUrl,
+        description
+      }
+    };
+  }
+  if (version === 1) {
+    return {
+      scheme: "exact",
+      network: X402_SOL_NETWORK_V1,
+      maxAmountRequired: atomic,
+      resource: resourceUrl,
+      description,
+      mimeType: "application/json",
+      payTo: PAY_SOL,
+      maxTimeoutSeconds: X402_MAX_TIMEOUT_SECONDS,
+      asset: USDC_SOL,
+      extra: { feePayer }
+    };
+  }
+  return {
+    scheme: "exact",
+    network: X402_SOL_NETWORK_V2,
+    amount: atomic,
+    asset: USDC_SOL,
+    payTo: PAY_SOL,
+    maxTimeoutSeconds: X402_MAX_TIMEOUT_SECONDS,
+    extra: {
+      feePayer,
+      mimeType: "application/json",
+      resource: resourceUrl,
+      description
+    }
+  };
+}
+
+function buildX402ChallengePayload(resourceUrl, feePayer) {
+  const description = X402_PRODUCT_DESCRIPTION;
+  const baseAccept = buildX402Accept(resourceUrl, feePayer, "base", 2);
+  const solanaAccept = buildX402Accept(resourceUrl, feePayer, "solana", 2);
+  return {
+    x402Version: 2,
+    error: "Payment required",
+    resource: {
+      url: resourceUrl,
+      description,
+      mimeType: "application/json"
+    },
+    accepts: [baseAccept, solanaAccept],
+    extensions: {
+      bazaar: {
+        info: {
+          input: { type: "http", method: "GET", queryParams: { limit: "25" } },
+          output: { type: "json", example: { tier: "pro", count: 25, opportunities: [{ symbol: "SOL", longVenue: "Hyperliquid", shortVenue: "Binance", netCarryAprPct: 28.4 }] } }
+        },
+        schema: {
+          $schema: "https://json-schema.org/draft/2020-12/schema",
+          type: "object",
+          properties: {
+            input: { type: "object", properties: { type: { const: "http" }, method: { enum: ["GET"] } }, required: ["type", "method"] },
+            output: { type: "object", properties: { type: { const: "json" } }, required: ["type"] }
+          },
+          required: ["input"]
+        }
+      }
+    }
+  };
+}
+
+function normalizeX402PayloadNetwork(paymentPayload) {
+  const raw = paymentPayload?.network ?? paymentPayload?.accepted?.network ?? null;
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim();
+  const lower = s.toLowerCase();
+  if (lower === X402_BASE_NETWORK_V1 || lower === X402_BASE_NETWORK_V2) {
+    return "base";
+  }
+  if (lower === X402_SOL_NETWORK_V1 || s === X402_SOL_NETWORK_V2) {
+    return "solana";
+  }
+  return null;
+}
+
+function detectX402Version(headerName, paymentPayload) {
+  if (paymentPayload?.x402Version === 1) return 1;
+  if (paymentPayload?.x402Version === 2) return 2;
+  return headerName === "X-PAYMENT" ? 1 : 2;
+}
+
+function x402ReplayMemSeen(key) {
+  const entry = x402ReplayStore.get(key);
+  if (!entry) return false;
+  if (entry.exp <= Date.now()) {
+    x402ReplayStore.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function x402ReplayMemPut(key) {
+  const nowMs = Date.now();
+  if (x402ReplayStore.size > 512) {
+    for (const [k, v] of x402ReplayStore.entries()) {
+      if (v.exp <= nowMs) x402ReplayStore.delete(k);
+    }
+  }
+  x402ReplayStore.set(key, { exp: nowMs + X402_REPLAY_TTL_SECONDS * 1000 });
+}
+
+async function x402ReplaySeen(env, key) {
+  if (x402ReplayMemSeen(key)) return true;
+  const stored = await kvGet(env, key);
+  return Boolean(stored);
+}
+
+async function x402ReplayRecord(env, key) {
+  x402ReplayMemPut(key);
+  try {
+    await kvPut(
+      env,
+      key,
+      JSON.stringify({ at: nowSec(), exp: nowSec() + X402_REPLAY_TTL_SECONDS }),
+      { expirationTtl: X402_REPLAY_TTL_SECONDS }
+    );
+  } catch {
+    // In-memory replay protection still holds if KV is unavailable.
+  }
+}
+
+async function handleX402Discovery(request, env, options = {}) {
+  const reqUrl = new URL(request.url);
+  const publicBase = (env?.PUBLIC_BASE_URL || reqUrl.origin || BASE_URL).replace(/\/+$/, "");
+  const resourceUrl = `${publicBase}${X402_RESOURCE_PATH}`;
+  const fee = await getX402FeePayer(options.fetchImpl, options);
+  const baseAccept = buildX402Accept(resourceUrl, fee.feePayer, "base", 2);
+  const solanaAccept = buildX402Accept(resourceUrl, fee.feePayer, "solana", 2);
+
+  return jsonResponse(
+    {
+      version: 1,
+      x402Version: 2,
+      kind: "resource-server",
+      service: SERVICE,
+      name: "FundingRadar",
+      serviceVersion: VERSION,
+      description:
+        "Pay-per-call x402 USDC micro-payment access to the full FundingRadar Pro 7-venue perp funding & basis arbitrage dataset ($0.01 per call) on Base Mainnet and Solana Mainnet.",
+      facilitator: X402_FACILITATOR_URL,
+      feePayer: fee.feePayer,
+      scheme: "exact",
+      maxTimeoutSeconds: X402_MAX_TIMEOUT_SECONDS,
+      networks: [
+        X402_BASE_NETWORK_V2,
+        X402_SOL_NETWORK_V2,
+        X402_BASE_NETWORK_V1,
+        X402_SOL_NETWORK_V1
+      ],
+      payToByChain: {
+        base: PAY_BASE,
+        solana: PAY_SOL
+      },
+      assetsByChain: {
+        base: USDC_BASE,
+        solana: USDC_SOL
+      },
+      headers: {
+        paymentSignature: "PAYMENT-SIGNATURE",
+        legacyPayment: "X-PAYMENT",
+        paymentRequired: "PAYMENT-REQUIRED",
+        paymentResponse: "PAYMENT-RESPONSE",
+        legacyPaymentResponse: "X-PAYMENT-RESPONSE"
+      },
+      resources: [resourceUrl],
+      endpoints: [
+        {
+          id: "x402-funding",
+          name: "FundingRadar Pro Perp Funding & Basis Arbitrage Dataset",
+          method: "GET",
+          url: resourceUrl,
+          description: X402_PRODUCT_DESCRIPTION,
+          price: {
+            amountAtomic: X402_PRICE_ATOMIC,
+            amountUsd: X402_PRICE_USD.toFixed(2),
+            asset: "USDC",
+            decimals: USDC_DECIMALS
+          },
+          accepts: [baseAccept, solanaAccept]
+        }
+      ],
+      instructions:
+        "GET /api/x402/funding without a PAYMENT-SIGNATURE header to receive HTTP 402 + base64 PAYMENT-REQUIRED challenge. Sign the Base (eip155:8453) or Solana (solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp) USDC payment ($0.01) and retry with PAYMENT-SIGNATURE to receive the full Pro funding dataset and PAYMENT-RESPONSE receipt."
+    },
+    200,
+    {
+      "cache-control": "public, max-age=300"
+    }
+  );
+}
+
+async function handleX402Funding(request, env) {
+  const reqUrl = new URL(request.url);
+  const publicBase = (env?.PUBLIC_BASE_URL || reqUrl.origin || BASE_URL).replace(/\/+$/, "");
+  const resourceUrl = `${publicBase}${X402_RESOURCE_PATH}`;
+  const facilitator = X402_FACILITATOR_URL;
+  const fee = await getX402FeePayer(globalThis.fetch, { facilitatorUrl: facilitator });
+
+  const sigHeader = request.headers.get("PAYMENT-SIGNATURE");
+  const legacyHeader = request.headers.get("X-PAYMENT");
+  const rawPayment = sigHeader || legacyHeader;
+
+  if (!rawPayment || request.method === "HEAD") {
+    const challenge = buildX402ChallengePayload(resourceUrl, fee.feePayer);
+    const res = jsonResponse(challenge, 402, {
+      "PAYMENT-REQUIRED": x402Base64Json(challenge),
+      "cache-control": "no-store"
+    });
+    return request.method === "HEAD" ? new Response(null, { status: 402, headers: res.headers }) : res;
+  }
+
+  let paymentPayload;
+  try {
+    paymentPayload = x402DecodeJsonBase64(rawPayment);
+  } catch {
+    return errorResponse(
+      402,
+      "invalid_payment_payload",
+      "Malformed payment header: expected base64-encoded JSON."
+    );
+  }
+  if (!paymentPayload || typeof paymentPayload !== "object" || Array.isArray(paymentPayload)) {
+    return errorResponse(
+      402,
+      "invalid_payment_payload",
+      "Malformed payment payload: expected a JSON object."
+    );
+  }
+
+  const chain = normalizeX402PayloadNetwork(paymentPayload);
+  if (!chain) {
+    return errorResponse(
+      402,
+      "unsupported_network",
+      `Unsupported payment network. Expected Base (${X402_BASE_NETWORK_V2}) or Solana (${X402_SOL_NETWORK_V2}).`
+    );
+  }
+
+  const version = detectX402Version(sigHeader ? "PAYMENT-SIGNATURE" : "X-PAYMENT", paymentPayload);
+  const paymentRequirements = buildX402Accept(resourceUrl, fee.feePayer, chain, version);
+
+  const sigKey = `x402:sig:${await sha256Hex(rawPayment)}`;
+  try {
+    if (await x402ReplaySeen(env, sigKey)) {
+      return errorResponse(
+        409,
+        "tx_already_used",
+        "This settled payment has already been redeemed."
+      );
+    }
+  } catch {
+    return errorResponse(
+      503,
+      "replay_check_unavailable",
+      "Could not verify payment replay state. Try again in a moment."
+    );
+  }
+
+  let verify;
+  try {
+    verify = await x402FetchJson(
+      globalThis.fetch,
+      `${facilitator}/verify`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "User-Agent": USER_AGENT
+        },
+        body: JSON.stringify({
+          x402Version: version,
+          paymentPayload,
+          paymentRequirements
+        })
+      },
+      10000
+    );
+  } catch (err) {
+    return errorResponse(
+      402,
+      "payment_verification_failed",
+      `Facilitator verify failed: ${err?.message || "network error"}`
+    );
+  }
+
+  if (!verify.ok || !verify.json || verify.json.isValid !== true) {
+    const reason =
+      verify.json?.invalidReason ||
+      verify.json?.error ||
+      `Facilitator verify returned HTTP ${verify.status}`;
+    return errorResponse(
+      402,
+      "payment_verification_failed",
+      `Payment verification failed: ${reason}`,
+      { invalidReason: reason }
+    );
+  }
+
+  let settle;
+  try {
+    settle = await x402FetchJson(
+      globalThis.fetch,
+      `${facilitator}/settle`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "User-Agent": USER_AGENT
+        },
+        body: JSON.stringify({
+          x402Version: version,
+          paymentPayload,
+          paymentRequirements
+        })
+      },
+      12000
+    );
+  } catch (err) {
+    return errorResponse(
+      402,
+      "payment_settlement_failed",
+      `Facilitator settle failed: ${err?.message || "network error"}`
+    );
+  }
+
+  const rawTxHash = String(settle.json?.transaction || settle.json?.txHash || "").trim();
+  if (!settle.ok || !settle.json || settle.json.success !== true || !rawTxHash) {
+    const reason =
+      settle.json?.errorReason ||
+      settle.json?.error ||
+      (!rawTxHash
+        ? "missing_settlement_tx_hash"
+        : `Facilitator settle returned HTTP ${settle.status}`);
+    return errorResponse(
+      402,
+      "payment_settlement_failed",
+      `Payment settlement failed: ${reason}`,
+      { settlementFailure: reason }
+    );
+  }
+
+  const normalizedTxHash = chain === "base" ? rawTxHash.toLowerCase() : rawTxHash;
+  const txKey = `x402:tx:${chain}:${normalizedTxHash}`;
+  try {
+    if (await x402ReplaySeen(env, txKey)) {
+      return errorResponse(
+        409,
+        "tx_already_used",
+        "This settled transaction has already been redeemed."
+      );
+    }
+  } catch {
+    return errorResponse(
+      503,
+      "replay_check_unavailable",
+      "Could not verify payment replay state. Try again in a moment."
+    );
+  }
+
+  await x402ReplayRecord(env, sigKey);
+  await x402ReplayRecord(env, txKey);
+
+  let snapshot;
+  try {
+    snapshot = await getSnapshot(env);
+  } catch (error) {
+    return errorResponse(
+      502,
+      "upstream_unavailable",
+      "Public perp funding APIs are temporarily unavailable. Try again shortly.",
+      { detail: String(error?.message || error) }
+    );
+  }
+
+  const sp = reqUrl.searchParams;
+  const dexOnly = boolParam(sp.get("dexOnly"));
+  const minOiParam = sp.get("minOiUsd");
+  const minOiUsd =
+    minOiParam !== null && minOiParam !== "" && Number.isFinite(Number(minOiParam))
+      ? Math.max(0, Number(minOiParam))
+      : 500_000;
+  const minAprParam = sp.get("minApr");
+  const minApr =
+    minAprParam !== null && minAprParam !== "" && Number.isFinite(Number(minAprParam))
+      ? Number(minAprParam)
+      : 0;
+  const minNetApr = sp.get("minNetApr");
+  const symbol = sp.get("symbol") || "";
+  const pool = dexOnly ? snapshot.dexOpportunities : snapshot.opportunities;
+  const filtered = filterOpportunities(pool, { minOiUsd, minApr, minNetApr, symbol });
+  const limit = intParam(sp.get("limit"), 100, 1, 100);
+  const slice = filtered.slice(0, limit).map((o) => publicOpportunity(o, { pro: true }));
+
+  const receiptNetwork =
+    chain === "base"
+      ? (version === 1 ? X402_BASE_NETWORK_V1 : X402_BASE_NETWORK_V2)
+      : (version === 1 ? X402_SOL_NETWORK_V1 : X402_SOL_NETWORK_V2);
+  const settledAt = new Date().toISOString();
+  const receipt = {
+    success: true,
+    x402Version: version,
+    network: receiptNetwork,
+    transaction: normalizedTxHash,
+    payer: settle.json.payer || paymentPayload?.payload?.payer || null,
+    amount: X402_PRICE_ATOMIC,
+    asset: chain === "base" ? USDC_BASE : USDC_SOL,
+    payTo: chain === "base" ? PAY_BASE : PAY_SOL,
+    settledAt
+  };
+  const receiptHeader = x402Base64Json(receipt);
+  const responseHeaders = {
+    "PAYMENT-RESPONSE": receiptHeader,
+    "cache-control": "no-store"
+  };
+  if (version === 1 || legacyHeader) {
+    responseHeaders["X-PAYMENT-RESPONSE"] = receiptHeader;
+  }
+
+  return jsonResponse(
+    {
+      ok: true,
+      service: SERVICE,
+      version: VERSION,
+      tier: "pro",
+      paymentMethod: "x402",
+      fetchedAt: snapshot.fetchedAt,
+      activeVenues: snapshot.activeVenues,
+      venueHealth: snapshot.venueHealth,
+      stats: snapshot.stats,
+      feeModel: snapshot.feeModel,
+      filters: {
+        dexOnly,
+        minOiUsd,
+        minApr,
+        ...(minNetApr !== null && minNetApr !== "" ? { minNetApr: Number(minNetApr) } : {}),
+        ...(symbol ? { symbol: symbol.toUpperCase() } : {})
+      },
+      totalMatched: filtered.length,
+      count: slice.length,
+      opportunities: slice,
+      dexOpportunities: snapshot.dexOpportunities.map((o) => publicOpportunity(o, { pro: true })),
+      coins: snapshot.coins,
+      payment: {
+        method: "x402",
+        x402Version: version,
+        chain,
+        network: receiptNetwork,
+        txHash: normalizedTxHash,
+        payer: receipt.payer,
+        amountAtomic: X402_PRICE_ATOMIC,
+        amountUsdc: X402_PRICE_USD,
+        asset: receipt.asset,
+        payTo: receipt.payTo,
+        settledAt
+      }
+    },
+    200,
+    responseHeaders
+  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -2267,6 +3355,12 @@ const MCP_TOOLS = [
     name: "get_top_funding_arbs",
     description:
       "FREE: Returns the top cross-venue perp funding rate arbitrage spreads (up to 12) across Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io with annualized gross/net APR and Hyperliquid open interest.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -2295,6 +3389,12 @@ const MCP_TOOLS = [
     name: "get_symbol_funding_rates",
     description:
       "FREE: Returns the full per-venue live funding rate breakdown (normalized to annualized APR % plus raw interval rate) for a specific coin symbol (e.g. BTC, ETH, SOL, XMR, HYPE), along with best all-venue and DEX-only arbitrage legs.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true
+    },
     inputSchema: {
       type: "object",
       required: ["symbol"],
@@ -2310,6 +3410,12 @@ const MCP_TOOLS = [
     name: "get_pro_funding_arbs",
     description:
       "PRO: Returns up to 100 cross-venue funding arbitrage spreads with full per-venue APR breakdowns, fee drag estimates, and custom filters. Requires a FundingRadar Pro key (Authorization: Bearer funding_... or arguments.apiKey).",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -2344,6 +3450,43 @@ function mcpToolResult(payload, isError = false) {
     structuredContent: payload,
     isError
   };
+}
+
+async function mcpHandleInBandX402(id, params, args, request, env, path, handler, queryKeys) {
+  const metaPayment = params?._meta && typeof params._meta === "object" ? params._meta["x402/payment"] : undefined;
+  const hdrSig = request.headers.get("PAYMENT-SIGNATURE");
+  const hdrLegacy = request.headers.get("X-PAYMENT");
+  if (metaPayment === undefined && !hdrSig && !hdrLegacy && args?.payWithX402 !== true) return null;
+  const u = new URL(request.url);
+  u.pathname = path;
+  u.search = "";
+  for (const k of queryKeys) {
+    if (args[k] !== undefined && args[k] !== null && args[k] !== "") u.searchParams.set(k, String(args[k]));
+  }
+  const synthHeaders = new Headers({ Accept: "application/json" });
+  if (metaPayment !== undefined && metaPayment !== null) {
+    if (typeof metaPayment === "string" && metaPayment.trim()) synthHeaders.set("PAYMENT-SIGNATURE", metaPayment.trim());
+    else if (typeof metaPayment === "object" && !Array.isArray(metaPayment)) synthHeaders.set("PAYMENT-SIGNATURE", x402Base64Json(metaPayment));
+    else synthHeaders.set("PAYMENT-SIGNATURE", "invalid");
+  } else if (hdrSig) {
+    synthHeaders.set("PAYMENT-SIGNATURE", hdrSig);
+  } else if (hdrLegacy) {
+    synthHeaders.set("X-PAYMENT", hdrLegacy);
+  }
+  const res = await handler(new Request(u.toString(), { method: "GET", headers: synthHeaders }), env);
+  let data = {};
+  try { data = await res.json(); } catch { data = { ok: false, error: "invalid_x402_response" }; }
+  if (res.status >= 200 && res.status < 300) {
+    const out = mcpToolResult(data, false);
+    const pr = res.headers.get("PAYMENT-RESPONSE") || res.headers.get("X-PAYMENT-RESPONSE");
+    if (pr) {
+      try { out._meta = { "x402/payment-response": x402DecodeJsonBase64(pr) }; } catch { out._meta = { "x402/payment-response": { raw: pr } }; }
+    }
+    return mcpOk(id, out);
+  }
+  const errOut = mcpToolResult(data, true);
+  if (res.status === 402) errOut._meta = { "x402/error": data };
+  return mcpOk(id, errOut);
 }
 
 async function mcpHandle(message, request, env) {
@@ -2477,16 +3620,22 @@ async function mcpHandle(message, request, env) {
     const headerKey = header.match(/^Bearer\s+(funding_[A-Za-z0-9_\-.]+)$/i)?.[1];
     const token = headerKey || String(args.apiKey || "");
     if (!token) {
+      const x402Out = await mcpHandleInBandX402(
+        id, params, args, request, env, X402_RESOURCE_PATH, handleX402Funding,
+        ["dexOnly", "minOiUsd", "minApr", "limit"]
+      );
+      if (x402Out) return x402Out;
       return mcpErr(
         id,
         -32001,
-        "A FundingRadar Pro key is required. Send Authorization: Bearer funding_... or pass arguments.apiKey."
+        "A FundingRadar Pro key is required (Authorization: Bearer funding_... or arguments.apiKey), OR pay $0.01 USDC per call natively in-band via params._meta['x402/payment'] (call with payWithX402: true for the x402 v2 challenge)."
       );
     }
-    if (!env.SIGNING_SECRET) {
+    const keySecret = getApiKeySecret(env);
+    if (!keySecret) {
       return mcpErr(id, -32603, "Pro auth is not configured on this deployment.");
     }
-    const verified = await verifyKey(token, env.SIGNING_SECRET);
+    const verified = await verifyKey(token, keySecret);
     if (!verified.ok) {
       return mcpErr(
         id,
@@ -2561,7 +3710,8 @@ const OPENAPI = {
     title: "FundingRadar API",
     version: VERSION,
     description:
-      "Cross-venue perpetual futures funding rate & basis arbitrage radar across Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io. Zero KYC, self-serve Base/Solana USDC Pro passes ($9/7d, $25/30d), real-time Discord/Telegram alerts, and free MCP server."
+      "Cross-venue perpetual futures funding rate & basis arbitrage radar across Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io. Zero KYC, self-serve Base/Solana USDC Pro passes ($9/7d, $25/30d), real-time Discord/Telegram alerts, and free MCP server.",
+    contact: { name: "FundingRadar", email: "tonicaeleana20071994@outlook.com", url: BASE_URL }
   },
   servers: [{ url: BASE_URL }],
   paths: {
@@ -2595,9 +3745,46 @@ const OPENAPI = {
         ]
       }
     },
+    "/api/checkout": {
+      post: {
+        summary: "Create a stateless HMAC-signed checkout token with an exact 6-decimal USDC amount ($9/7d pass7 or $25/30d pro30; 30-min TTL; 0 KV writes)",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                required: ["chain"],
+                properties: {
+                  chain: { type: "string", enum: ["base", "solana"] },
+                  plan: { type: "string", enum: ["pass7", "pro30"], default: "pass7" },
+                  payerAddress: { type: "string", description: "Optional Base 0x address or Solana base58 address to bind this checkout" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/activate": {
       post: {
-        summary: "Verify on-chain Base or Solana USDC payment ($9=7d, $25=30d) and mint stateless Pro key"
+        summary: "Verify exact on-chain Base or Solana USDC payment matching a signed checkoutToken and mint a single-use stateless Pro key",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                required: ["checkoutToken", "txHash"],
+                properties: {
+                  checkoutToken: { type: "string" },
+                  txHash: { type: "string" },
+                  chain: { type: "string", enum: ["base", "solana"] }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/pro/alerts": {
@@ -2607,6 +3794,24 @@ const OPENAPI = {
     },
     "/api/pro/alerts/test": {
       post: { summary: "Dispatch a live test alert to configured Discord/Telegram destination", security: [{ bearerAuth: [] }] }
+    },
+    "/api/x402/funding": {
+      get: {
+        summary: "x402 pay-per-call full Pro-tier 7-venue perpetual funding rate & basis arbitrage dataset ($0.01 USDC)",
+        description:
+          "Returns HTTP 402 + base64 PAYMENT-REQUIRED when called without PAYMENT-SIGNATURE (or legacy X-PAYMENT). Retry with a PayAI-verified and settled Base (eip155:8453) or Solana USDC payment to receive full cross-venue net APR spreads and per-venue funding matrices plus a PAYMENT-RESPONSE receipt header.",
+        parameters: [
+          { name: "minOiUsd", in: "query", schema: { type: "number", default: 500000 } },
+          { name: "minApr", in: "query", schema: { type: "number", default: 0 } },
+          { name: "dexOnly", in: "query", schema: { type: "boolean", default: false } },
+          { name: "symbol", in: "query", schema: { type: "string" } },
+          { name: "limit", in: "query", schema: { type: "integer", maximum: 100 } }
+        ],
+        responses: {
+          "200": { description: "Full Pro funding arbitrage dataset + PAYMENT-RESPONSE header" },
+          "402": { description: "x402 v2/v1 Payment Required challenge ($0.01 USDC on Base or Solana)" }
+        }
+      }
     },
     "/mcp": {
       post: { summary: "Streamable HTTP MCP 2025-03-26 JSON-RPC endpoint (3 tools)" }
@@ -2632,7 +3837,8 @@ Cross-venue perpetual futures funding rate & basis arbitrage radar, real-time Di
 - GET ${BASE_URL}/api/health — Service health, venues, storage, alerts config
 - GET ${BASE_URL}/api/opportunities — Free top-12 spreads (supports minOiUsd, minApr, dexOnly, symbol)
 - GET ${BASE_URL}/api/pro/opportunities — Pro top-100 spreads + full ratesByVenue + ?format=csv (Bearer funding_...)
-- POST ${BASE_URL}/api/activate — Self-serve Base/Solana USDC pass activation ($9/7d, $25/30d; zero KYC)
+- POST ${BASE_URL}/api/checkout — Step 1: Create stateless HMAC-signed checkout intent with exact 6-decimal USDC amount ($9/7d pass7, $25/30d pro30; optional payerAddress; 30-min TTL; 0 KV writes)
+- POST ${BASE_URL}/api/activate — Step 2: Verify exact on-chain Base/Solana USDC transfer matching { checkoutToken, txHash } and mint stateless Pro key (strict single-use replay protection; zero KYC)
 - GET/POST/DELETE ${BASE_URL}/api/pro/alerts — Pro Discord Webhook & Telegram push alerts (5-min cron, 6h dedup)
 - POST ${BASE_URL}/api/pro/alerts/test — Send live test alert
 - POST ${BASE_URL}/mcp — Free Streamable HTTP MCP 2025-03-26 server
@@ -2645,7 +3851,7 @@ Cross-venue perpetual futures funding rate & basis arbitrage radar, real-time Di
 ## USDC Payment Addresses (Zero KYC)
 - Base USDC (${USDC_BASE}): ${PAY_BASE}
 - Solana USDC (${USDC_SOL}): ${PAY_SOL}
-- Pricing: $9 USDC = 7-Day Pass | $25 USDC = 30-Day Pro Pass
+- Pricing: $9 USDC (+ micro-USDC checkout suffix) = 7-Day Pass (pass7) | $25 USDC (+ micro-USDC checkout suffix) = 30-Day Pro Pass (pro30)
 `;
 
 const ROBOTS_TXT = `User-agent: *
@@ -2682,7 +3888,7 @@ const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"
 /* Worker Fetch Router                                                 */
 /* ------------------------------------------------------------------ */
 
-const PAGE_HTML = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>FundingRadar — Cross-Venue Perp Funding & Basis Arbitrage Radar</title>\n  <meta name=\"description\" content=\"Real-time cross-venue perpetual futures funding rate arbitrage scanner across Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io. Free live spreads & MCP server; $9/$25 Base/Solana USDC Pro desk & Discord/Telegram push alerts.\">\n  <meta name=\"theme-color\" content=\"#07090b\">\n  <meta property=\"og:title\" content=\"FundingRadar — Cross-Venue Perp Funding Arbitrage Radar\">\n  <meta property=\"og:description\" content=\"Live annualized funding rate spreads across 8 perp venues, DEX-only mode, fee-adjusted net APR, free MCP server, and 5-minute Discord/Telegram alerts.\">\n  <meta property=\"og:type\" content=\"website\">\n  <meta property=\"og:url\" content=\"https://funding.monis.dpdns.org/\">\n  <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n  <style>\n    :root{\n      --bg:#07090b;\n      --panel:#0d1014;\n      --panel-2:#12171e;\n      --panel-3:#161c24;\n      --line:#1f2732;\n      --line-soft:rgba(255,255,255,.07);\n      --text:#edeae0;\n      --muted:#8d97a6;\n      --muted-2:#626c7a;\n      --emerald:#34d399;\n      --emerald-dim:rgba(52,211,153,.12);\n      --amber:#f59e0b;\n      --amber-dim:rgba(245,158,11,.12);\n      --rose:#fb7185;\n      --rose-dim:rgba(251,113,133,.12);\n      --serif:\"Iowan Old Style\",\"Palatino Linotype\",\"Book Antiqua\",Palatino,Georgia,serif;\n      --mono:\"SFMono-Regular\",ui-monospace,Menlo,Consolas,monospace;\n      --sans:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;\n    }\n    *{box-sizing:border-box}\n    [hidden]{display:none!important}\n    html{scroll-behavior:smooth;overflow-x:hidden}\n    body{\n      margin:0;\n      min-height:100vh;\n      overflow-x:hidden;\n      color:var(--text);\n      background:\n        radial-gradient(1080px 540px at 6% -10%,rgba(52,211,153,.09),transparent 60%),\n        radial-gradient(880px 480px at 94% -4%,rgba(245,158,11,.065),transparent 58%),\n        var(--bg);\n      font-family:var(--sans);\n      -webkit-font-smoothing:antialiased;\n      text-rendering:optimizeLegibility;\n    }\n    a{color:inherit}\n    button,input,select{font:inherit}\n    button{cursor:pointer}\n    ::selection{background:var(--emerald);color:#06120e}\n    .wrap{max-width:1280px;margin:0 auto;padding:0 24px}\n\n    /* Topbar */\n    .topbar{\n      position:sticky;top:0;z-index:50;\n      display:flex;align-items:center;justify-content:space-between;gap:14px;\n      padding:14px 24px;\n      border-bottom:1px solid var(--line-soft);\n      background:rgba(7,9,11,.84);\n      backdrop-filter:blur(16px);\n    }\n    .brand{\n      display:flex;align-items:center;gap:10px;text-decoration:none;\n      font-family:var(--mono);font-size:12px;letter-spacing:.2em;font-weight:700;\n      white-space:nowrap;\n    }\n    .brand-mark{\n      width:30px;height:30px;border-radius:8px;\n      background:var(--emerald);color:#06120e;\n      display:grid;place-items:center;\n      font-family:var(--serif);font-size:18px;font-weight:800;letter-spacing:0;\n      box-shadow:0 0 24px rgba(52,211,153,.24);\n      flex-shrink:0;\n    }\n    .nav{\n      display:flex;align-items:center;gap:22px;\n      font-family:var(--mono);font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);\n    }\n    .nav a{text-decoration:none;transition:color .16s}\n    .nav a:hover{color:var(--emerald)}\n    .top-right{display:flex;align-items:center;gap:10px}\n    .live-pill{\n      display:inline-flex;align-items:center;gap:7px;\n      padding:6px 11px;border-radius:999px;\n      border:1px solid rgba(52,211,153,.28);background:rgba(52,211,153,.07);\n      color:var(--emerald);font-family:var(--mono);font-size:10px;letter-spacing:.12em;\n      white-space:nowrap;\n    }\n    .dot{width:6px;height:6px;border-radius:50%;background:var(--emerald);animation:pulse 2.2s infinite}\n    @keyframes pulse{\n      0%{box-shadow:0 0 0 0 rgba(52,211,153,.5)}\n      70%{box-shadow:0 0 0 7px rgba(52,211,153,0)}\n      100%{box-shadow:0 0 0 0 rgba(52,211,153,0)}\n    }\n    .pro-chip{\n      display:none;padding:6px 10px;border-radius:999px;\n      background:var(--emerald);color:#06120e;\n      font-family:var(--mono);font-size:10px;font-weight:800;letter-spacing:.12em;\n    }\n    .pro-chip.on{display:inline-flex}\n\n    /* Hero */\n    .hero{padding:64px 0 32px}\n    .eyebrow{\n      font-family:var(--mono);font-size:10px;letter-spacing:.22em;text-transform:uppercase;\n      color:var(--muted);margin-bottom:18px;\n    }\n    h1{\n      font-family:var(--serif);font-weight:400;\n      font-size:clamp(40px,6.4vw,80px);\n      line-height:.98;letter-spacing:-.042em;margin:0;max-width:920px;\n    }\n    h1 em{font-style:italic;color:var(--emerald)}\n    .lede{max-width:660px;margin:20px 0 0;color:#b4b8be;font-size:15.5px;line-height:1.65}\n    .lede strong{color:var(--text);font-weight:600}\n    .hero-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:26px}\n    .btn{\n      display:inline-flex;align-items:center;justify-content:center;gap:8px;\n      min-height:42px;padding:0 16px;border-radius:9px;\n      text-decoration:none;font-family:var(--mono);font-size:11px;letter-spacing:.08em;\n      transition:transform .16s,border-color .16s,background .16s,color .16s;\n      white-space:nowrap;\n    }\n    .btn:hover{transform:translateY(-1px)}\n    .btn.primary{background:var(--emerald);border:1px solid var(--emerald);color:#06120e;font-weight:800}\n    .btn.ghost{background:rgba(255,255,255,.025);border:1px solid var(--line);color:var(--text)}\n    .btn.ghost:hover{border-color:#364252}\n    .btn.sm{min-height:34px;padding:0 12px;font-size:10px}\n    .btn.danger{background:transparent;border:1px solid rgba(251,113,133,.35);color:var(--rose)}\n    .btn:disabled{opacity:.55;cursor:wait;transform:none}\n\n    /* KPI Ticker */\n    .ticker-inner{\n      display:grid;grid-template-columns:repeat(4,1fr);\n      border-top:1px solid var(--line);border-bottom:1px solid var(--line);\n      background:rgba(13,16,20,.65);\n    }\n    .tick{padding:16px 18px;border-right:1px solid var(--line);min-width:0}\n    .tick:last-child{border-right:0}\n    .tick b{\n      display:block;font-family:var(--serif);font-size:28px;font-weight:400;line-height:1.1;\n      font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\n    }\n    .tick b.green{color:var(--emerald)}\n    .tick span{\n      display:block;margin-top:5px;\n      font-family:var(--mono);font-size:9px;letter-spacing:.15em;text-transform:uppercase;color:var(--muted);\n    }\n\n    /* Venue Strip */\n    .venue-strip{\n      display:flex;flex-wrap:wrap;align-items:center;gap:8px;\n      padding:16px 0 4px;\n    }\n    .venue-pill{\n      display:inline-flex;align-items:center;gap:6px;\n      padding:5px 10px;border-radius:999px;\n      border:1px solid var(--line);background:var(--panel);\n      font-family:var(--mono);font-size:10px;color:var(--muted);\n    }\n    .venue-pill.live{color:var(--text);border-color:rgba(52,211,153,.24)}\n    .v-dot{width:6px;height:6px;border-radius:50%;background:var(--muted-2)}\n    .venue-pill.live .v-dot{background:var(--emerald)}\n    .v-tag{\n      font-size:8.5px;padding:1px 5px;border-radius:4px;text-transform:uppercase;letter-spacing:.08em;\n      background:rgba(255,255,255,.06);color:var(--muted);\n    }\n    .venue-pill.dex .v-tag{background:var(--emerald-dim);color:var(--emerald)}\n\n    /* Main Layout */\n    .layout{\n      display:grid;grid-template-columns:minmax(0,1fr) 348px;gap:24px;\n      align-items:start;margin:24px auto 72px;\n    }\n    .panel{\n      background:var(--panel);border:1px solid var(--line);border-radius:14px;\n      overflow:hidden;\n    }\n\n    /* Controls Bar */\n    .controls{\n      display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;\n      padding:14px 16px;border-bottom:1px solid var(--line);background:var(--panel-2);\n    }\n    .ctrl-group{display:flex;flex-wrap:wrap;align-items:center;gap:6px}\n    .seg{\n      display:inline-flex;border:1px solid var(--line);border-radius:8px;\n      background:var(--bg);padding:2px;\n    }\n    .seg button{\n      border:0;background:transparent;color:var(--muted);\n      padding:6px 11px;border-radius:6px;\n      font-family:var(--mono);font-size:10px;letter-spacing:.08em;text-transform:uppercase;\n      transition:background .15s,color .15s;\n    }\n    .seg button.active{background:var(--emerald);color:#06120e;font-weight:800}\n    .chip-btn{\n      border:1px solid var(--line);background:var(--bg);color:var(--muted);\n      padding:6px 10px;border-radius:7px;\n      font-family:var(--mono);font-size:10px;letter-spacing:.06em;\n      transition:border-color .15s,color .15s,background .15s;\n    }\n    .chip-btn.active{border-color:var(--emerald);background:var(--emerald-dim);color:var(--emerald);font-weight:700}\n    .search-input{\n      width:146px;padding:7px 10px;border-radius:8px;\n      border:1px solid var(--line);background:var(--bg);color:var(--text);\n      font-family:var(--mono);font-size:11px;outline:none;\n    }\n    .search-input:focus{border-color:var(--emerald)}\n    .meta-bar{\n      display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;\n      padding:10px 16px;border-bottom:1px solid var(--line-soft);\n      font-family:var(--mono);font-size:10px;color:var(--muted);\n    }\n\n    /* Spread Matrix Table */\n    .table-wrap{width:100%;overflow-x:auto}\n    table.matrix{\n      width:100%;border-collapse:collapse;\n      font-variant-numeric:tabular-nums;\n    }\n    table.matrix th{\n      text-align:left;padding:11px 14px;\n      font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;\n      color:var(--muted);border-bottom:1px solid var(--line);background:rgba(255,255,255,.015);\n      white-space:nowrap;\n    }\n    table.matrix th.num,table.matrix td.num{text-align:right}\n    table.matrix tbody tr.row-main{\n      border-bottom:1px solid var(--line-soft);\n      transition:background .12s;cursor:pointer;\n    }\n    table.matrix tbody tr.row-main:hover{background:rgba(52,211,153,.04)}\n    table.matrix td{padding:12px 14px;vertical-align:middle;font-size:13px}\n    .sym-cell{display:flex;flex-direction:column;gap:2px}\n    .sym-name{font-family:var(--mono);font-size:13.5px;font-weight:700;color:var(--text)}\n    .sym-sub{font-family:var(--mono);font-size:10px;color:var(--muted)}\n    .leg{display:flex;flex-direction:column;gap:2px}\n    .leg-venue{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600}\n    .leg-badge{\n      font-family:var(--mono);font-size:8.5px;padding:1px 5px;border-radius:4px;\n      text-transform:uppercase;letter-spacing:.06em;\n    }\n    .leg-badge.short{background:var(--emerald-dim);color:var(--emerald)}\n    .leg-badge.long{background:var(--amber-dim);color:var(--amber)}\n    .leg-apr{font-family:var(--mono);font-size:11px;color:var(--muted)}\n    .apr-pos{color:var(--emerald)}\n    .apr-neg{color:var(--rose)}\n    .spread-gross{font-family:var(--mono);font-size:14px;font-weight:700;color:var(--emerald)}\n    .spread-net{font-family:var(--mono);font-size:13px;font-weight:600}\n    .spread-net.neg{color:var(--rose)}\n    .spread-net.pos{color:var(--text)}\n    .sub-metric{display:block;font-family:var(--mono);font-size:9.5px;color:var(--muted);margin-top:2px}\n    .score-pill{\n      display:inline-flex;align-items:center;justify-content:center;min-width:34px;\n      padding:3px 7px;border-radius:6px;\n      font-family:var(--mono);font-size:11px;font-weight:700;\n      background:rgba(255,255,255,.06);color:var(--text);\n    }\n    .score-pill.hi{background:var(--emerald-dim);color:var(--emerald)}\n    .score-pill.mid{background:var(--amber-dim);color:var(--amber)}\n\n    /* Expandable Detail Row */\n    tr.row-detail td{\n      padding:0 14px 14px;border-bottom:1px solid var(--line);\n      background:rgba(22,28,36,.6);\n    }\n    .detail-box{padding-top:12px}\n    .detail-head{\n      display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;\n      font-family:var(--mono);font-size:10px;color:var(--muted);margin-bottom:10px;\n    }\n    .venue-grid{\n      display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:8px;\n    }\n    .v-card{\n      padding:9px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);\n      font-family:var(--mono);\n    }\n    .v-card-top{display:flex;justify-content:space-between;align-items:center;font-size:10px;color:var(--muted)}\n    .v-card-apr{font-size:13px;font-weight:700;margin-top:4px}\n    .v-card-raw{font-size:9.5px;color:var(--muted-2);margin-top:2px}\n\n    /* Empty / Error State */\n    .state-box{\n      padding:42px 20px;text-align:center;color:var(--muted);\n      font-family:var(--mono);font-size:12px;\n    }\n    .state-box strong{display:block;color:var(--text);margin-bottom:6px;font-size:14px}\n\n    /* Sidebar */\n    .sidebar{display:flex;flex-direction:column;gap:16px}\n    .card{\n      background:var(--panel);border:1px solid var(--line);border-radius:14px;\n      padding:18px;\n    }\n    .card-kicker{\n      font-family:var(--mono);font-size:9.5px;letter-spacing:.18em;text-transform:uppercase;\n      color:var(--emerald);margin-bottom:8px;\n    }\n    .card h3{font-family:var(--serif);font-size:23px;font-weight:400;margin:0 0 8px}\n    .card p{margin:0 0 14px;color:var(--muted);font-size:13px;line-height:1.55}\n    .plan-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}\n    .plan-tile{\n      padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--panel-2);\n      text-align:left;color:var(--text);transition:border-color .15s;\n    }\n    .plan-tile:hover,.plan-tile.featured{border-color:rgba(52,211,153,.45)}\n    .plan-price{font-family:var(--serif);font-size:24px;line-height:1.1}\n    .plan-term{font-family:var(--mono);font-size:9.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.1em;margin-top:3px}\n    .feature-list{\n      list-style:none;padding:0;margin:0 0 14px;\n      display:flex;flex-direction:column;gap:6px;font-size:12.5px;color:#c7cbd2;\n    }\n    .feature-list li::before{content:\"→ \";color:var(--emerald);font-family:var(--mono)}\n    .code-box{\n      padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:var(--bg);\n      font-family:var(--mono);font-size:10.5px;color:#d6dce6;\n      overflow-x:auto;white-space:nowrap;margin-bottom:10px;\n    }\n\n    /* Forms */\n    .field{margin-bottom:11px}\n    .field label{\n      display:block;font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;\n      text-transform:uppercase;color:var(--muted);margin-bottom:5px;\n    }\n    .field input[type=\"text\"],.field input[type=\"url\"],.field input[type=\"number\"]{\n      width:100%;padding:9px 11px;border-radius:8px;\n      border:1px solid var(--line);background:var(--bg);color:var(--text);\n      font-family:var(--mono);font-size:11.5px;outline:none;\n    }\n    .field input:focus{border-color:var(--emerald)}\n    .field-row{display:grid;grid-template-columns:1fr 1fr;gap:8px}\n    .check-row{\n      display:flex;align-items:center;gap:8px;margin:10px 0 12px;\n      font-family:var(--mono);font-size:11px;color:var(--text);\n    }\n    .msg{\n      margin-top:10px;padding:9px 11px;border-radius:8px;\n      font-family:var(--mono);font-size:10.5px;line-height:1.45;word-break:break-word;\n    }\n    .msg.ok{background:var(--emerald-dim);border:1px solid rgba(52,211,153,.3);color:var(--emerald)}\n    .msg.err{background:var(--rose-dim);border:1px solid rgba(251,113,133,.3);color:var(--rose)}\n\n    /* Modal */\n    .modal-backdrop{\n      position:fixed;inset:0;z-index:100;\n      background:rgba(3,5,7,.78);backdrop-filter:blur(8px);\n      display:grid;place-items:center;padding:18px;\n    }\n    .modal{\n      width:100%;max-width:520px;max-height:92vh;overflow-y:auto;\n      background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:22px;\n    }\n    .modal-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}\n    .modal-head h3{font-family:var(--serif);font-size:25px;font-weight:400;margin:0}\n    .close-btn{\n      width:32px;height:32px;border-radius:8px;border:1px solid var(--line);\n      background:var(--panel-2);color:var(--text);font-size:16px;\n    }\n    .addr-box{\n      display:flex;align-items:center;justify-content:space-between;gap:8px;\n      padding:10px 12px;border-radius:9px;border:1px solid var(--line);background:var(--bg);\n      font-family:var(--mono);font-size:11px;margin:8px 0 12px;\n    }\n    .addr-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n    .divider{height:1px;background:var(--line);margin:16px 0}\n\n    /* Footer */\n    footer{\n      border-top:1px solid var(--line);padding:26px 0 42px;\n      color:var(--muted);font-size:12px;\n    }\n    .foot-inner{\n      display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;\n    }\n    .foot-links{\n      display:flex;flex-wrap:wrap;gap:16px;\n      font-family:var(--mono);font-size:10.5px;letter-spacing:.08em;\n    }\n    .foot-links a{text-decoration:none;color:var(--muted);transition:color .15s}\n    .foot-links a:hover{color:var(--emerald)}\n    .foot-note{margin-top:12px;font-family:var(--mono);font-size:10px;color:var(--muted-2);line-height:1.6}\n\n    /* Responsive */\n    @media (max-width: 980px){\n      .layout{grid-template-columns:1fr}\n      .nav{display:none}\n      .ticker-inner{grid-template-columns:repeat(2,1fr)}\n      .tick:nth-child(2){border-right:0}\n      .tick:nth-child(1),.tick:nth-child(2){border-bottom:1px solid var(--line)}\n    }\n    @media (max-width: 640px){\n      .wrap{padding:0 14px}\n      .topbar{padding:12px 14px}\n      .hero{padding:38px 0 22px}\n      .tick{padding:13px 12px}\n      .tick b{font-size:22px}\n      .controls{padding:12px}\n      .search-input{width:100%}\n      table.matrix th:nth-child(6),table.matrix td:nth-child(6){display:none}\n      table.matrix th,table.matrix td{padding:10px 8px;font-size:11.5px}\n      .sym-name{font-size:12px}\n      .spread-gross{font-size:12.5px}\n      .plan-grid,.field-row{grid-template-columns:1fr}\n    }\n  </style>\n</head>\n<body>\n  <header class=\"topbar\">\n    <a class=\"brand\" href=\"/\">\n      <span class=\"brand-mark\">F</span>\n      <span>FUNDINGRADAR</span>\n    </a>\n    <nav class=\"nav\" aria-label=\"Primary\">\n      <a href=\"#spreads\">Live Spreads</a>\n      <a href=\"#venues\">Venues</a>\n      <a href=\"#pro-desk\">Pro Alerts</a>\n      <a href=\"#mcp\">Free MCP</a>\n    </nav>\n    <div class=\"top-right\">\n      <span class=\"pro-chip\" id=\"pro-chip\">PRO ACTIVE</span>\n      <span class=\"live-pill\" id=\"live-pill\"><span class=\"dot\"></span><span id=\"live-count\">SCANNING</span></span>\n    </div>\n  </header>\n\n  <main class=\"wrap\">\n    <section class=\"hero\">\n      <div class=\"eyebrow\">Cross-Venue Perpetual Funding &amp; Basis Arbitrage · Zero API Keys · Zero KYC</div>\n      <h1>Capture the <em>spread</em> before funding flips.</h1>\n      <p class=\"lede\">\n        Live annualized funding rate spreads across <strong>Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io</strong> — normalized to exact venue intervals, filtered by Hyperliquid Open Interest, and adjusted for conservative 7-day round-trip taker fees.\n      </p>\n      <div class=\"hero-actions\">\n        <button class=\"btn primary\" type=\"button\" data-action=\"open-pro\">Unlock Pro Desk ($9 / 7d USDC)</button>\n        <a class=\"btn ghost\" href=\"#mcp\">Connect Free MCP</a>\n        <a class=\"btn ghost\" href=\"/api/opportunities\" target=\"_blank\" rel=\"noopener\">Live JSON Feed</a>\n      </div>\n    </section>\n\n    <section class=\"ticker\" aria-label=\"Live metrics\">\n      <div class=\"ticker-inner\">\n        <div class=\"tick\">\n          <b class=\"green\" id=\"kpi-top-apr\">—</b>\n          <span>Top Gross Spread (≥$500K OI)</span>\n        </div>\n        <div class=\"tick\">\n          <b id=\"kpi-top-sym\">—</b>\n          <span>Leading Liquid Pair</span>\n        </div>\n        <div class=\"tick\">\n          <b id=\"kpi-liquid-pairs\">—</b>\n          <span>Liquid Arb Pairs</span>\n        </div>\n        <div class=\"tick\">\n          <b id=\"kpi-venues\">—</b>\n          <span>Live Perp Venues</span>\n        </div>\n      </div>\n    </section>\n\n    <section class=\"venue-strip\" id=\"venues\" aria-label=\"Venue status\">\n      <span class=\"venue-pill\">Loading live venue feeds…</span>\n    </section>\n\n    <section class=\"layout\" id=\"spreads\">\n      <div class=\"panel\">\n        <div class=\"controls\">\n          <div class=\"ctrl-group\">\n            <div class=\"seg\" role=\"group\" aria-label=\"Venue universe\">\n              <button type=\"button\" class=\"active\" data-mode=\"all\">All Venues</button>\n              <button type=\"button\" data-mode=\"dex\">DEX-Only</button>\n            </div>\n            <button type=\"button\" class=\"chip-btn active\" data-oi=\"500000\">OI ≥ $500K</button>\n            <button type=\"button\" class=\"chip-btn\" data-oi=\"2000000\">≥ $2M</button>\n            <button type=\"button\" class=\"chip-btn\" data-oi=\"10000000\">≥ $10M</button>\n            <button type=\"button\" class=\"chip-btn\" data-oi=\"0\">All OI</button>\n          </div>\n          <div class=\"ctrl-group\">\n            <input class=\"search-input\" id=\"symbol-search\" type=\"text\" placeholder=\"Filter symbol (XMR)…\" aria-label=\"Filter symbol\">\n            <button class=\"btn ghost sm\" type=\"button\" data-action=\"refresh\">Refresh</button>\n            <button class=\"btn ghost sm\" type=\"button\" id=\"csv-btn\" data-action=\"download-csv\" hidden>CSV</button>\n          </div>\n        </div>\n\n        <div class=\"meta-bar\">\n          <span id=\"feed-status\">Fetching live venue rates…</span>\n          <span id=\"tier-status\">Free Tier · Top 12 Spreads</span>\n        </div>\n\n        <div class=\"table-wrap\">\n          <table class=\"matrix\" aria-label=\"Top Funding Arbitrage Spreads\">\n            <thead>\n              <tr>\n                <th>Symbol / HL OI</th>\n                <th>Short Leg</th>\n                <th>Long Leg</th>\n                <th class=\"num\">Gross APR</th>\n                <th class=\"num\">Est. Net (7d)</th>\n                <th class=\"num\">Score / Venues</th>\n              </tr>\n            </thead>\n            <tbody id=\"matrix-body\">\n              <tr><td colspan=\"6\" class=\"state-box\"><strong>Scanning 8 perp venues…</strong>Normalizing 1h, 4h, and 8h funding rates to annualized APR.</td></tr>\n            </tbody>\n          </table>\n        </div>\n      </div>\n\n      <aside class=\"sidebar\" id=\"pro-desk\">\n        <div class=\"card\" id=\"pro-card\">\n          <div class=\"card-kicker\">Zero-KYC Self-Serve USDC</div>\n          <h3>FundingRadar Pro Desk</h3>\n          <p>Instant stateless HMAC bearer key verified directly on Base or Solana mainnet. No Stripe, no email, no account table.</p>\n          <div class=\"plan-grid\">\n            <button type=\"button\" class=\"plan-tile\" data-action=\"open-pro\" data-plan-pick=\"pass7\">\n              <div class=\"plan-price\">$9</div>\n              <div class=\"plan-term\">7-Day Pass · USDC</div>\n            </button>\n            <button type=\"button\" class=\"plan-tile featured\" data-action=\"open-pro\" data-plan-pick=\"pro30\">\n              <div class=\"plan-price\">$25</div>\n              <div class=\"plan-term\">30-Day Pro · Best Value</div>\n            </button>\n          </div>\n          <ul class=\"feature-list\">\n            <li>Top 100 spreads + full per-venue APR matrix</li>\n            <li>Real-time 5-min Discord Webhook &amp; Telegram alerts</li>\n            <li>CSV export + custom net APR &amp; OI filters</li>\n            <li>Pro MCP tool (<code>get_pro_funding_arbs</code>)</li>\n          </ul>\n          <div style=\"display:flex;gap:8px;flex-wrap:wrap\">\n            <button class=\"btn primary\" style=\"flex:1\" type=\"button\" data-action=\"open-pro\">Activate / Enter Key</button>\n            <button class=\"btn ghost sm\" id=\"signout-btn\" type=\"button\" data-action=\"signout\" hidden>Sign Out</button>\n          </div>\n        </div>\n\n        <div class=\"card\" id=\"alerts-card\" hidden>\n          <div class=\"card-kicker\">5-Min Cron · 6h Dedup</div>\n          <h3>Discord &amp; Telegram Alerts</h3>\n          <p>Push instant alerts whenever a liquid spread crosses your APR threshold.</p>\n          <form id=\"alerts-form\">\n            <div class=\"field\">\n              <label for=\"alert-discord\">Discord Webhook URL</label>\n              <input id=\"alert-discord\" type=\"url\" placeholder=\"https://discord.com/api/webhooks/...\">\n            </div>\n            <div class=\"field\">\n              <label for=\"alert-tg\">Telegram Chat ID or @channel</label>\n              <input id=\"alert-tg\" type=\"text\" placeholder=\"-1001234567890 or @my_alerts\">\n            </div>\n            <div class=\"field-row\">\n              <div class=\"field\">\n                <label for=\"alert-apr\">Min Gross APR (%)</label>\n                <input id=\"alert-apr\" type=\"number\" min=\"0\" max=\"5000\" step=\"1\" value=\"40\">\n              </div>\n              <div class=\"field\">\n                <label for=\"alert-oi\">Min HL OI ($)</label>\n                <input id=\"alert-oi\" type=\"number\" min=\"0\" step=\"100000\" value=\"500000\">\n              </div>\n            </div>\n            <div class=\"field\">\n              <label for=\"alert-symbol\">Optional Symbol Filter</label>\n              <input id=\"alert-symbol\" type=\"text\" placeholder=\"Leave blank for all coins\">\n            </div>\n            <label class=\"check-row\">\n              <input id=\"alert-dex\" type=\"checkbox\">\n              <span>DEX-Only spreads (HL / Lighter / dYdX / Aster)</span>\n            </label>\n            <div style=\"display:flex;gap:8px;flex-wrap:wrap\">\n              <button class=\"btn primary sm\" style=\"flex:1\" type=\"submit\">Save Alerts</button>\n              <button class=\"btn ghost sm\" type=\"button\" data-action=\"test-alert\">Send Test</button>\n              <button class=\"btn danger sm\" type=\"button\" data-action=\"delete-alert\">Delete</button>\n            </div>\n            <div id=\"alert-msg\" class=\"msg\" hidden></div>\n          </form>\n        </div>\n\n        <div class=\"card\" id=\"mcp\">\n          <div class=\"card-kicker\">Streamable HTTP + Stdio</div>\n          <h3>Free Agent MCP Server</h3>\n          <p>Connect Claude, Cursor, Windsurf, or Codex to 3 live funding tools with zero API keys.</p>\n          <div class=\"code-box\" id=\"mcp-url-box\">https://funding.monis.dpdns.org/mcp</div>\n          <div style=\"display:flex;gap:8px;flex-wrap:wrap\">\n            <button class=\"btn ghost sm\" type=\"button\" data-action=\"copy\" data-copy=\"https://funding.monis.dpdns.org/mcp\">Copy MCP URL</button>\n            <a class=\"btn ghost sm\" href=\"/openapi.json\" target=\"_blank\" rel=\"noopener\">OpenAPI</a>\n            <a class=\"btn ghost sm\" href=\"/llms.txt\" target=\"_blank\" rel=\"noopener\">llms.txt</a>\n          </div>\n        </div>\n      </aside>\n    </section>\n  </main>\n\n  <footer>\n    <div class=\"wrap\">\n      <div class=\"foot-inner\">\n        <div class=\"foot-links\">\n          <a href=\"https://glama.ai/mcp/connectors/io.github.adityawirawan002/funding-radar\" rel=\"noopener\">Glama MCP</a>\n          <a href=\"https://sharp.monis.dpdns.org\" rel=\"noopener\">Sharp</a>\n          <a href=\"https://route.monis.dpdns.org\" rel=\"noopener\">AgentRoute</a>\n          <a href=\"https://tools.monis.dpdns.org\" rel=\"noopener\">MoniTools</a>\n        </div>\n        <div class=\"foot-links\">\n          <a href=\"/api/health\">Health</a>\n          <a href=\"/openapi.json\">OpenAPI</a>\n          <a href=\"/server.json\">server.json</a>\n          <a href=\"/llms.txt\">llms.txt</a>\n        </div>\n      </div>\n      <div class=\"foot-note\">\n        FundingRadar v1.0.0 — Read-only perpetual funding analytics across public exchange endpoints. Est. Net APR amortizes conservative 2× round-trip taker fees over a 7-day holding period. Not financial advice; no custody or order execution.\n      </div>\n    </div>\n  </footer>\n\n  <div class=\"modal-backdrop\" id=\"modal\" hidden role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"modal-title\">\n    <div class=\"modal\">\n      <div class=\"modal-head\">\n        <h3 id=\"modal-title\">Activate FundingRadar Pro</h3>\n        <button class=\"close-btn\" type=\"button\" data-action=\"close-modal\" aria-label=\"Close\">×</button>\n      </div>\n      <div class=\"plan-grid\">\n        <button type=\"button\" class=\"plan-tile modal-plan\" data-plan=\"pass7\">\n          <div class=\"plan-price\">$9 USDC</div>\n          <div class=\"plan-term\">7-Day Pass</div>\n        </button>\n        <button type=\"button\" class=\"plan-tile modal-plan featured selected\" data-plan=\"pro30\">\n          <div class=\"plan-price\">$25 USDC</div>\n          <div class=\"plan-term\">30-Day Pro</div>\n        </button>\n      </div>\n\n      <div class=\"seg\" style=\"margin-bottom:10px\" role=\"group\" aria-label=\"Payment network\">\n        <button type=\"button\" class=\"active\" data-chain=\"base\">Base USDC</button>\n        <button type=\"button\" data-chain=\"solana\">Solana USDC</button>\n      </div>\n\n      <div style=\"font-family:var(--mono);font-size:10px;color:var(--muted)\" id=\"chain-hint\">\n        Send 9 or 25 USDC on Base (ERC-20 0x8335…2913) to:\n      </div>\n      <div class=\"addr-box\">\n        <span class=\"addr-text\" id=\"pay-address\">0x9FEBfE0faE405d8A150E4734bf65B02565B28D3C</span>\n        <button class=\"btn ghost sm\" type=\"button\" data-action=\"copy-pay\">Copy</button>\n      </div>\n\n      <div class=\"field\">\n        <label for=\"tx-input\">Transaction Hash / Signature</label>\n        <input id=\"tx-input\" type=\"text\" placeholder=\"0x... (Base) or base58 signature (Solana)\">\n      </div>\n      <button class=\"btn primary\" style=\"width:100%\" type=\"button\" id=\"activate-btn\" data-action=\"activate\">Verify On-Chain &amp; Mint Key</button>\n      <div id=\"activate-msg\" class=\"msg\" hidden></div>\n\n      <div id=\"minted-box\" hidden style=\"margin-top:12px\">\n        <div style=\"font-family:var(--mono);font-size:10px;color:var(--emerald);margin-bottom:4px\">YOUR PRO KEY (SAVE THIS)</div>\n        <div class=\"code-box\" id=\"key-output\"></div>\n        <button class=\"btn ghost sm\" type=\"button\" data-action=\"copy-key\">Copy Key</button>\n      </div>\n\n      <div class=\"divider\"></div>\n      <div class=\"field\">\n        <label for=\"existing-key-input\">Already have a key?</label>\n        <input id=\"existing-key-input\" type=\"text\" placeholder=\"funding_...\">\n      </div>\n      <button class=\"btn ghost\" style=\"width:100%\" type=\"button\" data-action=\"use-key\">Unlock Dashboard with Key</button>\n    </div>\n  </div>\n\n  <script>\n    (() => {\n      const $ = (sel) => document.querySelector(sel);\n      const $$ = (sel) => Array.from(document.querySelectorAll(sel));\n      const STORAGE_KEY = \"funding_radar_pro_key\";\n      const PAY_CONFIG = {\n        base: {\n          address: \"0x9FEBfE0faE405d8A150E4734bf65B02565B28D3C\",\n          hint: \"Send 9 or 25 USDC on Base (ERC-20 0x833589fC…2913) to:\"\n        },\n        solana: {\n          address: \"AWLoj1kvKdq5BGWVa4BVhUyyp7RUpwYDBS6sfUdHa8DA\",\n          hint: \"Send 9 or 25 SPL USDC on Solana (EPjFWdd5…TDt1v) to:\"\n        }\n      };\n\n      const state = {\n        key: localStorage.getItem(STORAGE_KEY) || \"\",\n        dexOnly: false,\n        minOiUsd: 500000,\n        symbol: \"\",\n        chain: \"base\",\n        expanded: null,\n        detailCache: new Map(),\n        opportunities: [],\n        timer: null\n      };\n\n      function esc(v) {\n        return String(v ?? \"\")\n          .replace(/&/g, \"&amp;\")\n          .replace(/</g, \"&lt;\")\n          .replace(/>/g, \"&gt;\")\n          .replace(/\"/g, \"&quot;\");\n      }\n\n      function fmtUsd(n) {\n        const v = Number(n || 0);\n        if (v >= 1e9) return \"$\" + (v / 1e9).toFixed(2) + \"B\";\n        if (v >= 1e6) return \"$\" + (v / 1e6).toFixed(2) + \"M\";\n        if (v >= 1e3) return \"$\" + (v / 1e3).toFixed(1) + \"K\";\n        return \"$\" + v.toFixed(0);\n      }\n\n      function fmtApr(n) {\n        const v = Number(n || 0);\n        return (v > 0 ? \"+\" : \"\") + v.toFixed(1) + \"%\";\n      }\n\n      function fmtPrice(p) {\n        const v = Number(p || 0);\n        if (!v) return \"\";\n        if (v >= 1000) return \"$\" + v.toLocaleString(undefined, { maximumFractionDigits: 1 });\n        if (v >= 1) return \"$\" + v.toFixed(3);\n        return \"$\" + v.toFixed(5);\n      }\n\n      function buildQuery() {\n        const q = new URLSearchParams();\n        if (state.dexOnly) q.set(\"dexOnly\", \"true\");\n        q.set(\"minOiUsd\", String(state.minOiUsd));\n        if (state.symbol.trim()) q.set(\"symbol\", state.symbol.trim().toUpperCase());\n        return q.toString();\n      }\n\n      function syncProUi() {\n        const hasKey = Boolean(state.key);\n        $(\"#pro-chip\").classList.toggle(\"on\", hasKey);\n        $(\"#signout-btn\").hidden = !hasKey;\n        $(\"#csv-btn\").hidden = !hasKey;\n        $(\"#alerts-card\").hidden = !hasKey;\n        $(\"#tier-status\").textContent = hasKey\n          ? \"Pro Active · Top 100 + Full Matrix\"\n          : \"Free Tier · Top 12 Spreads\";\n      }\n\n      function renderVenues(venueHealth) {\n        const el = $(\"#venues\");\n        if (!Array.isArray(venueHealth) || !venueHealth.length) return;\n        el.innerHTML = venueHealth\n          .map(\n            (v) =>\n              `<span class=\"venue-pill ${v.live ? \"live\" : \"\"} ${v.type === \"dex\" ? \"dex\" : \"\"}\">` +\n              `<span class=\"v-dot\"></span>` +\n              `<span>${esc(v.label)}</span>` +\n              `<span class=\"v-tag\">${esc(v.type)}</span>` +\n              `<span>${v.live ? v.markets : \"offline\"}</span>` +\n              `</span>`\n          )\n          .join(\"\");\n      }\n\n      function renderDetailHtml(opp, coinDetail) {\n        const ratesMap = opp.ratesByVenue || coinDetail?.ratesByVenue || null;\n        if (!ratesMap) {\n          return `<div class=\"detail-box\"><div class=\"detail-head\"><span>Loading per-venue breakdown…</span></div></div>`;\n        }\n        const rates = Object.values(ratesMap).sort((a, b) => b.apr - a.apr);\n        const cards = rates\n          .map((r) => {\n            const cls = r.apr >= 0 ? \"apr-pos\" : \"apr-neg\";\n            return (\n              `<div class=\"v-card\">` +\n              `<div class=\"v-card-top\"><span>${esc(r.label || r.venue)}</span><span>${esc(r.intervalHours)}h · ${esc(String(r.type || \"\").toUpperCase())}</span></div>` +\n              `<div class=\"v-card-apr ${cls}\">${fmtApr(r.apr)} APR</div>` +\n              `<div class=\"v-card-raw\">Raw ${(Number(r.rate) * 100).toFixed(4)}% · ${esc(r.takerFeeBps)} bps</div>` +\n              `</div>`\n            );\n          })\n          .join(\"\");\n        const be = opp.breakevenDays != null ? `${opp.breakevenDays}d fee breakeven` : \"n/a\";\n        return (\n          `<div class=\"detail-box\">` +\n          `<div class=\"detail-head\">` +\n          `<span>${esc(opp.symbol)} Cross-Venue Funding Matrix (${rates.length} live venues)</span>` +\n          `<span>${esc(be)} · HL OI ${fmtUsd(opp.hlOpenInterestUsd)}</span>` +\n          `</div>` +\n          `<div class=\"venue-grid\">${cards}</div>` +\n          `</div>`\n        );\n      }\n\n      function renderTable() {\n        const body = $(\"#matrix-body\");\n        const list = state.opportunities;\n        if (!list.length) {\n          body.innerHTML =\n            `<tr><td colspan=\"6\" class=\"state-box\"><strong>No matching spreads</strong>Try lowering the OI floor or clearing the symbol filter.</td></tr>`;\n          return;\n        }\n        const rows = [];\n        for (const o of list) {\n          const scoreCls = o.arbScore >= 75 ? \"hi\" : o.arbScore >= 50 ? \"mid\" : \"\";\n          const netCls = o.netSpreadApr >= 0 ? \"pos\" : \"neg\";\n          const shortCls = o.shortApr >= 0 ? \"apr-pos\" : \"apr-neg\";\n          const longCls = o.longApr >= 0 ? \"apr-pos\" : \"apr-neg\";\n          rows.push(\n            `<tr class=\"row-main\" data-symbol=\"${esc(o.symbol)}\">` +\n              `<td><div class=\"sym-cell\"><span class=\"sym-name\">${esc(o.symbol)}</span>` +\n              `<span class=\"sym-sub\">${fmtUsd(o.hlOpenInterestUsd)} OI${o.markPrice ? \" · \" + fmtPrice(o.markPrice) : \"\"}</span></div></td>` +\n              `<td><div class=\"leg\"><span class=\"leg-venue\"><span class=\"leg-badge short\">Short</span>${esc(o.shortVenueLabel)}</span>` +\n              `<span class=\"leg-apr ${shortCls}\">${fmtApr(o.shortApr)} (${esc(o.shortIntervalHours)}h)</span></div></td>` +\n              `<td><div class=\"leg\"><span class=\"leg-venue\"><span class=\"leg-badge long\">Long</span>${esc(o.longVenueLabel)}</span>` +\n              `<span class=\"leg-apr ${longCls}\">${fmtApr(o.longApr)} (${esc(o.longIntervalHours)}h)</span></div></td>` +\n              `<td class=\"num\"><span class=\"spread-gross\">${o.grossSpreadApr.toFixed(1)}%</span>` +\n              `<span class=\"sub-metric\">gross/yr</span></td>` +\n              `<td class=\"num\"><span class=\"spread-net ${netCls}\">${o.netSpreadApr.toFixed(1)}%</span>` +\n              `<span class=\"sub-metric\">${o.breakevenDays != null ? o.breakevenDays + \"d b/e\" : \"7d net\"}</span></td>` +\n              `<td class=\"num\"><span class=\"score-pill ${scoreCls}\">${o.arbScore}</span>` +\n              `<span class=\"sub-metric\">${o.venuesCount} venues</span></td>` +\n            `</tr>`\n          );\n          if (state.expanded === o.symbol) {\n            const cached = state.detailCache.get(o.symbol);\n            rows.push(\n              `<tr class=\"row-detail\"><td colspan=\"6\">${renderDetailHtml(o, cached)}</td></tr>`\n            );\n          }\n        }\n        body.innerHTML = rows.join(\"\");\n      }\n\n      async function loadCoinDetail(symbol) {\n        if (state.detailCache.has(symbol)) return;\n        try {\n          const res = await fetch(\"/mcp\", {\n            method: \"POST\",\n            headers: { \"content-type\": \"application/json\" },\n            body: JSON.stringify({\n              jsonrpc: \"2.0\",\n              id: 1,\n              method: \"tools/call\",\n              params: { name: \"get_symbol_funding_rates\", arguments: { symbol } }\n            })\n          });\n          const data = await res.json();\n          const sc = data?.result?.structuredContent;\n          if (sc && sc.ratesByVenue) {\n            state.detailCache.set(symbol, sc);\n            if (state.expanded === symbol) renderTable();\n          }\n        } catch {\n          /* non-fatal */\n        }\n      }\n\n      async function load() {\n        const qs = buildQuery();\n        const endpoint = state.key ? `/api/pro/opportunities?${qs}` : `/api/opportunities?${qs}`;\n        const headers = state.key ? { authorization: `Bearer ${state.key}` } : {};\n        $(\"#feed-status\").textContent = \"Refreshing live venue feeds…\";\n        try {\n          let res = await fetch(endpoint, { headers });\n          if (res.status === 401 && state.key) {\n            state.key = \"\";\n            localStorage.removeItem(STORAGE_KEY);\n            syncProUi();\n            res = await fetch(`/api/opportunities?${qs}`);\n          }\n          const data = await res.json();\n          if (!res.ok || !data.ok) {\n            throw new Error(data.message || `HTTP ${res.status}`);\n          }\n          state.opportunities = data.opportunities || [];\n          const st = data.stats || {};\n          $(\"#kpi-top-apr\").textContent = st.topSpreadApr ? `${Number(st.topSpreadApr).toFixed(1)}%` : \"0.0%\";\n          $(\"#kpi-top-sym\").textContent = st.topSymbol || \"—\";\n          $(\"#kpi-liquid-pairs\").textContent = String(state.dexOnly ? st.liquidDexPairs ?? 0 : st.liquidPairs ?? 0);\n          $(\"#kpi-venues\").textContent = `${st.venuesLive || 0} / ${st.venuesConfigured || 8}`;\n          $(\"#live-count\").textContent = `${st.venuesLive || 0} VENUES LIVE`;\n          renderVenues(data.venueHealth);\n          const ts = data.fetchedAt ? new Date(data.fetchedAt).toLocaleTimeString() : \"now\";\n          $(\"#feed-status\").textContent = `Showing ${data.count} of ${data.totalMatched} matched · Updated ${ts}`;\n          renderTable();\n        } catch (err) {\n          $(\"#feed-status\").textContent = `Feed error: ${err.message}`;\n          $(\"#matrix-body\").innerHTML =\n            `<tr><td colspan=\"6\" class=\"state-box\"><strong>Could not load live spreads</strong>${esc(err.message)}</td></tr>`;\n        }\n      }\n\n      function openModal(planId) {\n        if (planId) {\n          $$(\".modal-plan\").forEach((el) => el.classList.toggle(\"selected\", el.dataset.plan === planId));\n        }\n        $(\"#modal\").hidden = false;\n      }\n      function closeModal() {\n        $(\"#modal\").hidden = true;\n      }\n      function setChain(chain) {\n        state.chain = chain === \"solana\" ? \"solana\" : \"base\";\n        $$(\"[data-chain]\").forEach((el) => el.classList.toggle(\"active\", el.dataset.chain === state.chain));\n        $(\"#pay-address\").textContent = PAY_CONFIG[state.chain].address;\n        $(\"#chain-hint\").textContent = PAY_CONFIG[state.chain].hint;\n      }\n\n      async function copyText(text) {\n        try {\n          await navigator.clipboard.writeText(text);\n        } catch {\n          /* ignore clipboard errors */\n        }\n      }\n\n      function showMsg(el, text, isOk) {\n        el.textContent = text;\n        el.className = `msg ${isOk ? \"ok\" : \"err\"}`;\n        el.hidden = false;\n      }\n\n      async function activate() {\n        const txHash = ($(\"#tx-input\").value || \"\").trim();\n        const msg = $(\"#activate-msg\");\n        const btn = $(\"#activate-btn\");\n        if (!txHash) {\n          showMsg(msg, \"Paste your Base tx hash (0x...) or Solana signature first.\", false);\n          return;\n        }\n        btn.disabled = true;\n        msg.hidden = true;\n        try {\n          const res = await fetch(\"/api/activate\", {\n            method: \"POST\",\n            headers: { \"content-type\": \"application/json\" },\n            body: JSON.stringify({ chain: state.chain, txHash })\n          });\n          const data = await res.json();\n          if (!res.ok || !data.ok) {\n            showMsg(msg, data.message || \"Verification failed.\", false);\n            return;\n          }\n          state.key = data.apiKey;\n          localStorage.setItem(STORAGE_KEY, data.apiKey);\n          $(\"#key-output\").textContent = data.apiKey;\n          $(\"#minted-box\").hidden = false;\n          showMsg(msg, `Unlocked ${data.plan} (${data.amountUsdc} USDC verified on ${data.chain}).`, true);\n          syncProUi();\n          load();\n          loadAlertsConfig();\n        } catch (err) {\n          showMsg(msg, `Activation request failed: ${err.message}`, false);\n        } finally {\n          btn.disabled = false;\n        }\n      }\n\n      function useExistingKey() {\n        const k = ($(\"#existing-key-input\").value || \"\").trim();\n        const msg = $(\"#activate-msg\");\n        if (!k.startsWith(\"funding_\")) {\n          showMsg(msg, \"Key must start with funding_...\", false);\n          return;\n        }\n        state.key = k;\n        localStorage.setItem(STORAGE_KEY, k);\n        syncProUi();\n        closeModal();\n        load();\n        loadAlertsConfig();\n      }\n\n      function signOut() {\n        state.key = \"\";\n        localStorage.removeItem(STORAGE_KEY);\n        syncProUi();\n        load();\n      }\n\n      async function downloadCsv() {\n        if (!state.key) return openModal();\n        try {\n          const res = await fetch(`/api/pro/opportunities?${buildQuery()}&format=csv`, {\n            headers: { authorization: `Bearer ${state.key}` }\n          });\n          if (!res.ok) return;\n          const blob = await res.blob();\n          const url = URL.createObjectURL(blob);\n          const a = document.createElement(\"a\");\n          a.href = url;\n          a.download = \"funding-radar-opportunities.csv\";\n          a.click();\n          URL.revokeObjectURL(url);\n        } catch {\n          /* ignore */\n        }\n      }\n\n      async function loadAlertsConfig() {\n        if (!state.key) return;\n        try {\n          const res = await fetch(\"/api/pro/alerts\", {\n            headers: { authorization: `Bearer ${state.key}` }\n          });\n          const data = await res.json();\n          if (res.ok && data.alert) {\n            $(\"#alert-discord\").value = data.alert.discordWebhookUrl || \"\";\n            $(\"#alert-tg\").value = data.alert.telegramChatId || \"\";\n            $(\"#alert-apr\").value = data.alert.minApr ?? 40;\n            $(\"#alert-oi\").value = data.alert.minOiUsd ?? 500000;\n            $(\"#alert-symbol\").value = data.alert.symbol || \"\";\n            $(\"#alert-dex\").checked = Boolean(data.alert.dexOnly);\n          }\n        } catch {\n          /* ignore */\n        }\n      }\n\n      async function saveAlerts(ev) {\n        ev.preventDefault();\n        const msg = $(\"#alert-msg\");\n        const payload = {\n          discordWebhookUrl: $(\"#alert-discord\").value.trim(),\n          telegramChatId: $(\"#alert-tg\").value.trim(),\n          minApr: Number($(\"#alert-apr\").value || 40),\n          minOiUsd: Number($(\"#alert-oi\").value || 500000),\n          symbol: $(\"#alert-symbol\").value.trim().toUpperCase(),\n          dexOnly: $(\"#alert-dex\").checked,\n          enabled: true\n        };\n        try {\n          const res = await fetch(\"/api/pro/alerts\", {\n            method: \"POST\",\n            headers: {\n              \"content-type\": \"application/json\",\n              authorization: `Bearer ${state.key}`\n            },\n            body: JSON.stringify(payload)\n          });\n          const data = await res.json();\n          showMsg(msg, data.ok ? \"Alert subscription saved (5-min cron active).\" : data.message || \"Save failed.\", Boolean(data.ok));\n        } catch (err) {\n          showMsg(msg, `Error: ${err.message}`, false);\n        }\n      }\n\n      async function sendTestAlert() {\n        const msg = $(\"#alert-msg\");\n        try {\n          const res = await fetch(\"/api/pro/alerts/test\", {\n            method: \"POST\",\n            headers: { authorization: `Bearer ${state.key}` }\n          });\n          const data = await res.json();\n          showMsg(\n            msg,\n            data.delivered ? \"Test alert delivered!\" : data.message || \"Delivery failed (check webhook/bot).\",\n            Boolean(data.delivered)\n          );\n        } catch (err) {\n          showMsg(msg, `Test failed: ${err.message}`, false);\n        }\n      }\n\n      async function deleteAlerts() {\n        const msg = $(\"#alert-msg\");\n        try {\n          const res = await fetch(\"/api/pro/alerts\", {\n            method: \"DELETE\",\n            headers: { authorization: `Bearer ${state.key}` }\n          });\n          const data = await res.json();\n          if (data.ok) {\n            $(\"#alert-discord\").value = \"\";\n            $(\"#alert-tg\").value = \"\";\n            $(\"#alert-symbol\").value = \"\";\n            showMsg(msg, \"Alert subscription deleted.\", true);\n          }\n        } catch (err) {\n          showMsg(msg, `Delete failed: ${err.message}`, false);\n        }\n      }\n\n      document.addEventListener(\"click\", (ev) => {\n        const modeBtn = ev.target.closest(\"[data-mode]\");\n        if (modeBtn) {\n          state.dexOnly = modeBtn.dataset.mode === \"dex\";\n          $$(\"[data-mode]\").forEach((b) => b.classList.toggle(\"active\", b === modeBtn));\n          load();\n          return;\n        }\n        const oiBtn = ev.target.closest(\"[data-oi]\");\n        if (oiBtn) {\n          state.minOiUsd = Number(oiBtn.dataset.oi || 0);\n          $$(\"[data-oi]\").forEach((b) => b.classList.toggle(\"active\", b === oiBtn));\n          load();\n          return;\n        }\n        const chainBtn = ev.target.closest(\"[data-chain]\");\n        if (chainBtn) {\n          setChain(chainBtn.dataset.chain);\n          return;\n        }\n        const planBtn = ev.target.closest(\"[data-plan]\");\n        if (planBtn) {\n          $$(\".modal-plan\").forEach((b) => b.classList.toggle(\"selected\", b === planBtn));\n          return;\n        }\n        const actionBtn = ev.target.closest(\"[data-action]\");\n        if (actionBtn) {\n          const act = actionBtn.dataset.action;\n          if (act === \"open-pro\") openModal(actionBtn.dataset.planPick);\n          else if (act === \"close-modal\") closeModal();\n          else if (act === \"refresh\") load();\n          else if (act === \"activate\") activate();\n          else if (act === \"use-key\") useExistingKey();\n          else if (act === \"signout\") signOut();\n          else if (act === \"download-csv\") downloadCsv();\n          else if (act === \"test-alert\") sendTestAlert();\n          else if (act === \"delete-alert\") deleteAlerts();\n          else if (act === \"copy\") copyText(actionBtn.dataset.copy || \"\");\n          else if (act === \"copy-pay\") copyText(PAY_CONFIG[state.chain].address);\n          else if (act === \"copy-key\") copyText($(\"#key-output\").textContent || \"\");\n          return;\n        }\n        const row = ev.target.closest(\"tr.row-main\");\n        if (row && row.dataset.symbol) {\n          const sym = row.dataset.symbol;\n          state.expanded = state.expanded === sym ? null : sym;\n          renderTable();\n          const opp = state.opportunities.find((x) => x.symbol === sym);\n          if (state.expanded === sym && opp && !opp.ratesByVenue) {\n            loadCoinDetail(sym);\n          }\n        }\n      });\n\n      let searchTimer;\n      $(\"#symbol-search\")?.addEventListener(\"input\", (ev) => {\n        clearTimeout(searchTimer);\n        searchTimer = setTimeout(() => {\n          state.symbol = ev.target.value || \"\";\n          load();\n        }, 280);\n      });\n      $(\"#alerts-form\")?.addEventListener(\"submit\", saveAlerts);\n      $(\"#modal\")?.addEventListener(\"click\", (ev) => {\n        if (ev.target === $(\"#modal\")) closeModal();\n      });\n      document.addEventListener(\"keydown\", (ev) => {\n        if (ev.key === \"Escape\" && !$(\"#modal\").hidden) closeModal();\n      });\n      document.addEventListener(\"visibilitychange\", () => {\n        if (document.visibilityState === \"visible\") load();\n      });\n\n      syncProUi();\n      load();\n      if (state.key) loadAlertsConfig();\n      state.timer = setInterval(() => {\n        if (document.visibilityState === \"visible\") load();\n      }, 30000);\n    })();\n  </script>\n</body>\n</html>\n";
+const PAGE_HTML = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>FundingRadar — Cross-Venue Perp Funding & Basis Arbitrage Radar</title>\n  <meta name=\"description\" content=\"Real-time cross-venue perpetual futures funding rate arbitrage scanner across Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io. Free live spreads & MCP server; $9/$25 Base/Solana USDC Pro desk & Discord/Telegram push alerts.\">\n  <meta name=\"theme-color\" content=\"#07090b\">\n  <meta property=\"og:title\" content=\"FundingRadar — Cross-Venue Perp Funding Arbitrage Radar\">\n  <meta property=\"og:description\" content=\"Live annualized funding rate spreads across 8 perp venues, DEX-only mode, fee-adjusted net APR, free MCP server, and 5-minute Discord/Telegram alerts.\">\n  <meta property=\"og:type\" content=\"website\">\n  <meta property=\"og:url\" content=\"https://funding.monis.dpdns.org/\">\n  <link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">\n  <style>\n    :root{\n      --bg:#07090b;\n      --panel:#0d1014;\n      --panel-2:#12171e;\n      --panel-3:#161c24;\n      --line:#1f2732;\n      --line-soft:rgba(255,255,255,.07);\n      --text:#edeae0;\n      --muted:#8d97a6;\n      --muted-2:#626c7a;\n      --emerald:#34d399;\n      --emerald-dim:rgba(52,211,153,.12);\n      --amber:#f59e0b;\n      --amber-dim:rgba(245,158,11,.12);\n      --rose:#fb7185;\n      --rose-dim:rgba(251,113,133,.12);\n      --serif:\"Iowan Old Style\",\"Palatino Linotype\",\"Book Antiqua\",Palatino,Georgia,serif;\n      --mono:\"SFMono-Regular\",ui-monospace,Menlo,Consolas,monospace;\n      --sans:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,\"Segoe UI\",sans-serif;\n    }\n    *{box-sizing:border-box}\n    [hidden]{display:none!important}\n    html{scroll-behavior:smooth;overflow-x:hidden}\n    body{\n      margin:0;\n      min-height:100vh;\n      overflow-x:hidden;\n      color:var(--text);\n      background:\n        radial-gradient(1080px 540px at 6% -10%,rgba(52,211,153,.09),transparent 60%),\n        radial-gradient(880px 480px at 94% -4%,rgba(245,158,11,.065),transparent 58%),\n        var(--bg);\n      font-family:var(--sans);\n      -webkit-font-smoothing:antialiased;\n      text-rendering:optimizeLegibility;\n    }\n    a{color:inherit}\n    button,input,select{font:inherit}\n    button{cursor:pointer}\n    ::selection{background:var(--emerald);color:#06120e}\n    .wrap{max-width:1280px;margin:0 auto;padding:0 24px}\n\n    /* Topbar */\n    .topbar{\n      position:sticky;top:0;z-index:50;\n      display:flex;align-items:center;justify-content:space-between;gap:14px;\n      padding:14px 24px;\n      border-bottom:1px solid var(--line-soft);\n      background:rgba(7,9,11,.84);\n      backdrop-filter:blur(16px);\n    }\n    .brand{\n      display:flex;align-items:center;gap:10px;text-decoration:none;\n      font-family:var(--mono);font-size:12px;letter-spacing:.2em;font-weight:700;\n      white-space:nowrap;\n    }\n    .brand-mark{\n      width:30px;height:30px;border-radius:8px;\n      background:var(--emerald);color:#06120e;\n      display:grid;place-items:center;\n      font-family:var(--serif);font-size:18px;font-weight:800;letter-spacing:0;\n      box-shadow:0 0 24px rgba(52,211,153,.24);\n      flex-shrink:0;\n    }\n    .nav{\n      display:flex;align-items:center;gap:22px;\n      font-family:var(--mono);font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);\n    }\n    .nav a{text-decoration:none;transition:color .16s}\n    .nav a:hover{color:var(--emerald)}\n    .top-right{display:flex;align-items:center;gap:10px}\n    .live-pill{\n      display:inline-flex;align-items:center;gap:7px;\n      padding:6px 11px;border-radius:999px;\n      border:1px solid rgba(52,211,153,.28);background:rgba(52,211,153,.07);\n      color:var(--emerald);font-family:var(--mono);font-size:10px;letter-spacing:.12em;\n      white-space:nowrap;\n    }\n    .dot{width:6px;height:6px;border-radius:50%;background:var(--emerald);animation:pulse 2.2s infinite}\n    @keyframes pulse{\n      0%{box-shadow:0 0 0 0 rgba(52,211,153,.5)}\n      70%{box-shadow:0 0 0 7px rgba(52,211,153,0)}\n      100%{box-shadow:0 0 0 0 rgba(52,211,153,0)}\n    }\n    .pro-chip{\n      display:none;padding:6px 10px;border-radius:999px;\n      background:var(--emerald);color:#06120e;\n      font-family:var(--mono);font-size:10px;font-weight:800;letter-spacing:.12em;\n    }\n    .pro-chip.on{display:inline-flex}\n\n    /* Hero */\n    .hero{padding:64px 0 32px}\n    .eyebrow{\n      font-family:var(--mono);font-size:10px;letter-spacing:.22em;text-transform:uppercase;\n      color:var(--muted);margin-bottom:18px;\n    }\n    h1{\n      font-family:var(--serif);font-weight:400;\n      font-size:clamp(40px,6.4vw,80px);\n      line-height:.98;letter-spacing:-.042em;margin:0;max-width:920px;\n    }\n    h1 em{font-style:italic;color:var(--emerald)}\n    .lede{max-width:660px;margin:20px 0 0;color:#b4b8be;font-size:15.5px;line-height:1.65}\n    .lede strong{color:var(--text);font-weight:600}\n    .hero-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:26px}\n    .btn{\n      display:inline-flex;align-items:center;justify-content:center;gap:8px;\n      min-height:42px;padding:0 16px;border-radius:9px;\n      text-decoration:none;font-family:var(--mono);font-size:11px;letter-spacing:.08em;\n      transition:transform .16s,border-color .16s,background .16s,color .16s;\n      white-space:nowrap;\n    }\n    .btn:hover{transform:translateY(-1px)}\n    .btn.primary{background:var(--emerald);border:1px solid var(--emerald);color:#06120e;font-weight:800}\n    .btn.ghost{background:rgba(255,255,255,.025);border:1px solid var(--line);color:var(--text)}\n    .btn.ghost:hover{border-color:#364252}\n    .btn.sm{min-height:34px;padding:0 12px;font-size:10px}\n    .btn.danger{background:transparent;border:1px solid rgba(251,113,133,.35);color:var(--rose)}\n    .btn:disabled{opacity:.55;cursor:wait;transform:none}\n\n    /* KPI Ticker */\n    .ticker-inner{\n      display:grid;grid-template-columns:repeat(4,1fr);\n      border-top:1px solid var(--line);border-bottom:1px solid var(--line);\n      background:rgba(13,16,20,.65);\n    }\n    .tick{padding:16px 18px;border-right:1px solid var(--line);min-width:0}\n    .tick:last-child{border-right:0}\n    .tick b{\n      display:block;font-family:var(--serif);font-size:28px;font-weight:400;line-height:1.1;\n      font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\n    }\n    .tick b.green{color:var(--emerald)}\n    .tick span{\n      display:block;margin-top:5px;\n      font-family:var(--mono);font-size:9px;letter-spacing:.15em;text-transform:uppercase;color:var(--muted);\n    }\n\n    /* Venue Strip */\n    .venue-strip{\n      display:flex;flex-wrap:wrap;align-items:center;gap:8px;\n      padding:16px 0 4px;\n    }\n    .venue-pill{\n      display:inline-flex;align-items:center;gap:6px;\n      padding:5px 10px;border-radius:999px;\n      border:1px solid var(--line);background:var(--panel);\n      font-family:var(--mono);font-size:10px;color:var(--muted);\n    }\n    .venue-pill.live{color:var(--text);border-color:rgba(52,211,153,.24)}\n    .v-dot{width:6px;height:6px;border-radius:50%;background:var(--muted-2)}\n    .venue-pill.live .v-dot{background:var(--emerald)}\n    .v-tag{\n      font-size:8.5px;padding:1px 5px;border-radius:4px;text-transform:uppercase;letter-spacing:.08em;\n      background:rgba(255,255,255,.06);color:var(--muted);\n    }\n    .venue-pill.dex .v-tag{background:var(--emerald-dim);color:var(--emerald)}\n\n    /* Main Layout */\n    .layout{\n      display:grid;grid-template-columns:minmax(0,1fr) 348px;gap:24px;\n      align-items:start;margin:24px auto 72px;\n    }\n    .panel{\n      background:var(--panel);border:1px solid var(--line);border-radius:14px;\n      overflow:hidden;\n    }\n\n    /* Controls Bar */\n    .controls{\n      display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;\n      padding:14px 16px;border-bottom:1px solid var(--line);background:var(--panel-2);\n    }\n    .ctrl-group{display:flex;flex-wrap:wrap;align-items:center;gap:6px}\n    .seg{\n      display:inline-flex;border:1px solid var(--line);border-radius:8px;\n      background:var(--bg);padding:2px;\n    }\n    .seg button{\n      border:0;background:transparent;color:var(--muted);\n      padding:6px 11px;border-radius:6px;\n      font-family:var(--mono);font-size:10px;letter-spacing:.08em;text-transform:uppercase;\n      transition:background .15s,color .15s;\n    }\n    .seg button.active{background:var(--emerald);color:#06120e;font-weight:800}\n    .chip-btn{\n      border:1px solid var(--line);background:var(--bg);color:var(--muted);\n      padding:6px 10px;border-radius:7px;\n      font-family:var(--mono);font-size:10px;letter-spacing:.06em;\n      transition:border-color .15s,color .15s,background .15s;\n    }\n    .chip-btn.active{border-color:var(--emerald);background:var(--emerald-dim);color:var(--emerald);font-weight:700}\n    .search-input{\n      width:146px;padding:7px 10px;border-radius:8px;\n      border:1px solid var(--line);background:var(--bg);color:var(--text);\n      font-family:var(--mono);font-size:11px;outline:none;\n    }\n    .search-input:focus{border-color:var(--emerald)}\n    .meta-bar{\n      display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;\n      padding:10px 16px;border-bottom:1px solid var(--line-soft);\n      font-family:var(--mono);font-size:10px;color:var(--muted);\n    }\n\n    /* Spread Matrix Table */\n    .table-wrap{width:100%;overflow-x:auto}\n    table.matrix{\n      width:100%;border-collapse:collapse;\n      font-variant-numeric:tabular-nums;\n    }\n    table.matrix th{\n      text-align:left;padding:11px 14px;\n      font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;\n      color:var(--muted);border-bottom:1px solid var(--line);background:rgba(255,255,255,.015);\n      white-space:nowrap;\n    }\n    table.matrix th.num,table.matrix td.num{text-align:right}\n    table.matrix tbody tr.row-main{\n      border-bottom:1px solid var(--line-soft);\n      transition:background .12s;cursor:pointer;\n    }\n    table.matrix tbody tr.row-main:hover{background:rgba(52,211,153,.04)}\n    table.matrix td{padding:12px 14px;vertical-align:middle;font-size:13px}\n    .sym-cell{display:flex;flex-direction:column;gap:2px}\n    .sym-name{font-family:var(--mono);font-size:13.5px;font-weight:700;color:var(--text)}\n    .sym-sub{font-family:var(--mono);font-size:10px;color:var(--muted)}\n    .leg{display:flex;flex-direction:column;gap:2px}\n    .leg-venue{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600}\n    .leg-badge{\n      font-family:var(--mono);font-size:8.5px;padding:1px 5px;border-radius:4px;\n      text-transform:uppercase;letter-spacing:.06em;\n    }\n    .leg-badge.short{background:var(--emerald-dim);color:var(--emerald)}\n    .leg-badge.long{background:var(--amber-dim);color:var(--amber)}\n    .leg-apr{font-family:var(--mono);font-size:11px;color:var(--muted)}\n    .apr-pos{color:var(--emerald)}\n    .apr-neg{color:var(--rose)}\n    .spread-gross{font-family:var(--mono);font-size:14px;font-weight:700;color:var(--emerald)}\n    .spread-net{font-family:var(--mono);font-size:13px;font-weight:600}\n    .spread-net.neg{color:var(--rose)}\n    .spread-net.pos{color:var(--text)}\n    .sub-metric{display:block;font-family:var(--mono);font-size:9.5px;color:var(--muted);margin-top:2px}\n    .score-pill{\n      display:inline-flex;align-items:center;justify-content:center;min-width:34px;\n      padding:3px 7px;border-radius:6px;\n      font-family:var(--mono);font-size:11px;font-weight:700;\n      background:rgba(255,255,255,.06);color:var(--text);\n    }\n    .score-pill.hi{background:var(--emerald-dim);color:var(--emerald)}\n    .score-pill.mid{background:var(--amber-dim);color:var(--amber)}\n\n    /* Expandable Detail Row */\n    tr.row-detail td{\n      padding:0 14px 14px;border-bottom:1px solid var(--line);\n      background:rgba(22,28,36,.6);\n    }\n    .detail-box{padding-top:12px}\n    .detail-head{\n      display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;\n      font-family:var(--mono);font-size:10px;color:var(--muted);margin-bottom:10px;\n    }\n    .venue-grid{\n      display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:8px;\n    }\n    .v-card{\n      padding:9px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);\n      font-family:var(--mono);\n    }\n    .v-card-top{display:flex;justify-content:space-between;align-items:center;font-size:10px;color:var(--muted)}\n    .v-card-apr{font-size:13px;font-weight:700;margin-top:4px}\n    .v-card-raw{font-size:9.5px;color:var(--muted-2);margin-top:2px}\n\n    /* Empty / Error State */\n    .state-box{\n      padding:42px 20px;text-align:center;color:var(--muted);\n      font-family:var(--mono);font-size:12px;\n    }\n    .state-box strong{display:block;color:var(--text);margin-bottom:6px;font-size:14px}\n\n    /* Sidebar */\n    .sidebar{display:flex;flex-direction:column;gap:16px}\n    .card{\n      background:var(--panel);border:1px solid var(--line);border-radius:14px;\n      padding:18px;\n    }\n    .card-kicker{\n      font-family:var(--mono);font-size:9.5px;letter-spacing:.18em;text-transform:uppercase;\n      color:var(--emerald);margin-bottom:8px;\n    }\n    .card h3{font-family:var(--serif);font-size:23px;font-weight:400;margin:0 0 8px}\n    .card p{margin:0 0 14px;color:var(--muted);font-size:13px;line-height:1.55}\n    .plan-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}\n    .plan-tile{\n      padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--panel-2);\n      text-align:left;color:var(--text);transition:border-color .15s;\n    }\n    .plan-tile:hover,.plan-tile.featured{border-color:rgba(52,211,153,.45)}\n    .plan-price{font-family:var(--serif);font-size:24px;line-height:1.1}\n    .plan-term{font-family:var(--mono);font-size:9.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.1em;margin-top:3px}\n    .feature-list{\n      list-style:none;padding:0;margin:0 0 14px;\n      display:flex;flex-direction:column;gap:6px;font-size:12.5px;color:#c7cbd2;\n    }\n    .feature-list li::before{content:\"→ \";color:var(--emerald);font-family:var(--mono)}\n    .code-box{\n      padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:var(--bg);\n      font-family:var(--mono);font-size:10.5px;color:#d6dce6;\n      overflow-x:auto;white-space:nowrap;margin-bottom:10px;\n    }\n\n    /* Forms */\n    .field{margin-bottom:11px}\n    .field label{\n      display:block;font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;\n      text-transform:uppercase;color:var(--muted);margin-bottom:5px;\n    }\n    .field input[type=\"text\"],.field input[type=\"url\"],.field input[type=\"number\"]{\n      width:100%;padding:9px 11px;border-radius:8px;\n      border:1px solid var(--line);background:var(--bg);color:var(--text);\n      font-family:var(--mono);font-size:11.5px;outline:none;\n    }\n    .field input:focus{border-color:var(--emerald)}\n    .field-row{display:grid;grid-template-columns:1fr 1fr;gap:8px}\n    .check-row{\n      display:flex;align-items:center;gap:8px;margin:10px 0 12px;\n      font-family:var(--mono);font-size:11px;color:var(--text);\n    }\n    .msg{\n      margin-top:10px;padding:9px 11px;border-radius:8px;\n      font-family:var(--mono);font-size:10.5px;line-height:1.45;word-break:break-word;\n    }\n    .msg.ok{background:var(--emerald-dim);border:1px solid rgba(52,211,153,.3);color:var(--emerald)}\n    .msg.err{background:var(--rose-dim);border:1px solid rgba(251,113,133,.3);color:var(--rose)}\n\n    /* Modal */\n    .modal-backdrop{\n      position:fixed;inset:0;z-index:100;\n      background:rgba(3,5,7,.78);backdrop-filter:blur(8px);\n      display:grid;place-items:center;padding:18px;\n    }\n    .modal{\n      width:100%;max-width:520px;max-height:92vh;overflow-y:auto;\n      background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:22px;\n    }\n    .modal-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}\n    .modal-head h3{font-family:var(--serif);font-size:25px;font-weight:400;margin:0}\n    .close-btn{\n      width:32px;height:32px;border-radius:8px;border:1px solid var(--line);\n      background:var(--panel-2);color:var(--text);font-size:16px;\n    }\n    .addr-box{\n      display:flex;align-items:center;justify-content:space-between;gap:8px;\n      padding:10px 12px;border-radius:9px;border:1px solid var(--line);background:var(--bg);\n      font-family:var(--mono);font-size:11px;margin:8px 0 12px;\n    }\n    .addr-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n    .divider{height:1px;background:var(--line);margin:16px 0}\n\n    /* Footer */\n    footer{\n      border-top:1px solid var(--line);padding:26px 0 42px;\n      color:var(--muted);font-size:12px;\n    }\n    .foot-inner{\n      display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;\n    }\n    .foot-links{\n      display:flex;flex-wrap:wrap;gap:16px;\n      font-family:var(--mono);font-size:10.5px;letter-spacing:.08em;\n    }\n    .foot-links a{text-decoration:none;color:var(--muted);transition:color .15s}\n    .foot-links a:hover{color:var(--emerald)}\n    .foot-note{margin-top:12px;font-family:var(--mono);font-size:10px;color:var(--muted-2);line-height:1.6}\n\n    /* Responsive */\n    @media (max-width: 980px){\n      .layout{grid-template-columns:1fr}\n      .nav{display:none}\n      .ticker-inner{grid-template-columns:repeat(2,1fr)}\n      .tick:nth-child(2){border-right:0}\n      .tick:nth-child(1),.tick:nth-child(2){border-bottom:1px solid var(--line)}\n    }\n    @media (max-width: 640px){\n      .wrap{padding:0 14px}\n      .topbar{padding:12px 14px}\n      .hero{padding:38px 0 22px}\n      .tick{padding:13px 12px}\n      .tick b{font-size:22px}\n      .controls{padding:12px}\n      .search-input{width:100%}\n      table.matrix th:nth-child(6),table.matrix td:nth-child(6){display:none}\n      table.matrix th,table.matrix td{padding:10px 8px;font-size:11.5px}\n      .sym-name{font-size:12px}\n      .spread-gross{font-size:12.5px}\n      .plan-grid,.field-row{grid-template-columns:1fr}\n    }\n  </style>\n</head>\n<body>\n  <header class=\"topbar\">\n    <a class=\"brand\" href=\"/\">\n      <span class=\"brand-mark\">F</span>\n      <span>FUNDINGRADAR</span>\n    </a>\n    <nav class=\"nav\" aria-label=\"Primary\">\n      <a href=\"#spreads\">Live Spreads</a>\n      <a href=\"#venues\">Venues</a>\n      <a href=\"#pro-desk\">Pro Alerts</a>\n      <a href=\"#mcp\">Free MCP</a>\n    </nav>\n    <div class=\"top-right\">\n      <span class=\"pro-chip\" id=\"pro-chip\">PRO ACTIVE</span>\n      <span class=\"live-pill\" id=\"live-pill\"><span class=\"dot\"></span><span id=\"live-count\">SCANNING</span></span>\n    </div>\n  </header>\n\n  <main class=\"wrap\">\n    <section class=\"hero\">\n      <div class=\"eyebrow\">Cross-Venue Perpetual Funding &amp; Basis Arbitrage · Zero API Keys · Zero KYC</div>\n      <h1>Capture the <em>spread</em> before funding flips.</h1>\n      <p class=\"lede\">\n        Live annualized funding rate spreads across <strong>Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io</strong> — normalized to exact venue intervals, filtered by Hyperliquid Open Interest, and adjusted for conservative 7-day round-trip taker fees.\n      </p>\n      <div class=\"hero-actions\">\n        <button class=\"btn primary\" type=\"button\" data-action=\"open-pro\">Unlock Pro Desk ($9 / 7d USDC)</button>\n        <a class=\"btn ghost\" href=\"#mcp\">Connect Free MCP</a>\n        <a class=\"btn ghost\" href=\"/api/opportunities\" target=\"_blank\" rel=\"noopener\">Live JSON Feed</a>\n      </div>\n    </section>\n\n    <section class=\"ticker\" aria-label=\"Live metrics\">\n      <div class=\"ticker-inner\">\n        <div class=\"tick\">\n          <b class=\"green\" id=\"kpi-top-apr\">—</b>\n          <span>Top Gross Spread (≥$500K OI)</span>\n        </div>\n        <div class=\"tick\">\n          <b id=\"kpi-top-sym\">—</b>\n          <span>Leading Liquid Pair</span>\n        </div>\n        <div class=\"tick\">\n          <b id=\"kpi-liquid-pairs\">—</b>\n          <span>Liquid Arb Pairs</span>\n        </div>\n        <div class=\"tick\">\n          <b id=\"kpi-venues\">—</b>\n          <span>Live Perp Venues</span>\n        </div>\n      </div>\n    </section>\n\n    <section class=\"venue-strip\" id=\"venues\" aria-label=\"Venue status\">\n      <span class=\"venue-pill\">Loading live venue feeds…</span>\n    </section>\n\n    <section class=\"layout\" id=\"spreads\">\n      <div class=\"panel\">\n        <div class=\"controls\">\n          <div class=\"ctrl-group\">\n            <div class=\"seg\" role=\"group\" aria-label=\"Venue universe\">\n              <button type=\"button\" class=\"active\" data-mode=\"all\">All Venues</button>\n              <button type=\"button\" data-mode=\"dex\">DEX-Only</button>\n            </div>\n            <button type=\"button\" class=\"chip-btn active\" data-oi=\"500000\">OI ≥ $500K</button>\n            <button type=\"button\" class=\"chip-btn\" data-oi=\"2000000\">≥ $2M</button>\n            <button type=\"button\" class=\"chip-btn\" data-oi=\"10000000\">≥ $10M</button>\n            <button type=\"button\" class=\"chip-btn\" data-oi=\"0\">All OI</button>\n          </div>\n          <div class=\"ctrl-group\">\n            <input class=\"search-input\" id=\"symbol-search\" type=\"text\" placeholder=\"Filter symbol (XMR)…\" aria-label=\"Filter symbol\">\n            <button class=\"btn ghost sm\" type=\"button\" data-action=\"refresh\">Refresh</button>\n            <button class=\"btn ghost sm\" type=\"button\" id=\"csv-btn\" data-action=\"download-csv\" hidden>CSV</button>\n          </div>\n        </div>\n\n        <div class=\"meta-bar\">\n          <span id=\"feed-status\">Fetching live venue rates…</span>\n          <span id=\"tier-status\">Free Tier · Top 12 Spreads</span>\n        </div>\n\n        <div class=\"table-wrap\">\n          <table class=\"matrix\" aria-label=\"Top Funding Arbitrage Spreads\">\n            <thead>\n              <tr>\n                <th>Symbol / HL OI</th>\n                <th>Short Leg</th>\n                <th>Long Leg</th>\n                <th class=\"num\">Gross APR</th>\n                <th class=\"num\">Est. Net (7d)</th>\n                <th class=\"num\">Score / Venues</th>\n              </tr>\n            </thead>\n            <tbody id=\"matrix-body\">\n              <tr><td colspan=\"6\" class=\"state-box\"><strong>Scanning 8 perp venues…</strong>Normalizing 1h, 4h, and 8h funding rates to annualized APR.</td></tr>\n            </tbody>\n          </table>\n        </div>\n      </div>\n\n      <aside class=\"sidebar\" id=\"pro-desk\">\n        <div class=\"card\" id=\"pro-card\">\n          <div class=\"card-kicker\">Instant Self-Serve USDC</div>\n          <h3>FundingRadar Pro Desk</h3>\n          <p>Instant Pro API key verified directly on Base or Solana mainnet — no account or recurring subscription required.</p>\n          <div class=\"plan-grid\">\n            <button type=\"button\" class=\"plan-tile\" data-action=\"open-pro\" data-plan-pick=\"pass7\">\n              <div class=\"plan-price\">$9</div>\n              <div class=\"plan-term\">7-Day Pass · USDC</div>\n            </button>\n            <button type=\"button\" class=\"plan-tile featured\" data-action=\"open-pro\" data-plan-pick=\"pro30\">\n              <div class=\"plan-price\">$25</div>\n              <div class=\"plan-term\">30-Day Pro · Best Value</div>\n            </button>\n          </div>\n          <ul class=\"feature-list\">\n            <li>Top 100 spreads + full per-venue APR matrix</li>\n            <li>Real-time 5-min Discord Webhook &amp; Telegram alerts</li>\n            <li>CSV export + custom net APR &amp; OI filters</li>\n            <li>Pro MCP tool (<code>get_pro_funding_arbs</code>)</li>\n          </ul>\n          <div style=\"display:flex;gap:8px;flex-wrap:wrap\">\n            <button class=\"btn primary\" style=\"flex:1\" type=\"button\" data-action=\"open-pro\">Activate / Enter Key</button>\n            <button class=\"btn ghost sm\" id=\"signout-btn\" type=\"button\" data-action=\"signout\" hidden>Sign Out</button>\n          </div>\n        </div>\n\n        <div class=\"card\" id=\"alerts-card\" hidden>\n          <div class=\"card-kicker\">5-Min Cron · 6h Dedup</div>\n          <h3>Discord &amp; Telegram Alerts</h3>\n          <p>Push instant alerts whenever a liquid spread crosses your APR threshold.</p>\n          <form id=\"alerts-form\">\n            <div class=\"field\">\n              <label for=\"alert-discord\">Discord Webhook URL</label>\n              <input id=\"alert-discord\" type=\"url\" placeholder=\"https://discord.com/api/webhooks/...\">\n            </div>\n            <div class=\"field\">\n              <label for=\"alert-tg\">Telegram Chat ID or @channel</label>\n              <input id=\"alert-tg\" type=\"text\" placeholder=\"-1001234567890 or @my_alerts\">\n            </div>\n            <div class=\"field-row\">\n              <div class=\"field\">\n                <label for=\"alert-apr\">Min Gross APR (%)</label>\n                <input id=\"alert-apr\" type=\"number\" min=\"0\" max=\"5000\" step=\"1\" value=\"40\">\n              </div>\n              <div class=\"field\">\n                <label for=\"alert-oi\">Min HL OI ($)</label>\n                <input id=\"alert-oi\" type=\"number\" min=\"0\" step=\"100000\" value=\"500000\">\n              </div>\n            </div>\n            <div class=\"field\">\n              <label for=\"alert-symbol\">Optional Symbol Filter</label>\n              <input id=\"alert-symbol\" type=\"text\" placeholder=\"Leave blank for all coins\">\n            </div>\n            <label class=\"check-row\">\n              <input id=\"alert-dex\" type=\"checkbox\">\n              <span>DEX-Only spreads (HL / Lighter / dYdX / Aster)</span>\n            </label>\n            <div style=\"display:flex;gap:8px;flex-wrap:wrap\">\n              <button class=\"btn primary sm\" style=\"flex:1\" type=\"submit\">Save Alerts</button>\n              <button class=\"btn ghost sm\" type=\"button\" data-action=\"test-alert\">Send Test</button>\n              <button class=\"btn danger sm\" type=\"button\" data-action=\"delete-alert\">Delete</button>\n            </div>\n            <div id=\"alert-msg\" class=\"msg\" hidden></div>\n          </form>\n        </div>\n\n        <div class=\"card\" id=\"mcp\">\n          <div class=\"card-kicker\">Streamable HTTP + Stdio</div>\n          <h3>Free Agent MCP Server</h3>\n          <p>Connect Claude, Cursor, Windsurf, or Codex to 3 live funding tools with zero API keys.</p>\n          <div class=\"code-box\" id=\"mcp-url-box\">https://funding.monis.dpdns.org/mcp</div>\n          <div style=\"display:flex;gap:8px;flex-wrap:wrap\">\n            <button class=\"btn ghost sm\" type=\"button\" data-action=\"copy\" data-copy=\"https://funding.monis.dpdns.org/mcp\">Copy MCP URL</button>\n            <a class=\"btn ghost sm\" href=\"/openapi.json\" target=\"_blank\" rel=\"noopener\">OpenAPI</a>\n            <a class=\"btn ghost sm\" href=\"/llms.txt\" target=\"_blank\" rel=\"noopener\">llms.txt</a>\n          </div>\n        </div>\n\n        <div class=\"card\" id=\"x402\">\n          <div class=\"card-kicker\">Pay-Per-Call API</div>\n          <h3>Automated Agent Billing (x402)</h3>\n          <p>AI agents and scripts can discover per-call access at <a href=\"/.well-known/x402\"><code>GET /.well-known/x402</code></a> and fetch the full Pro funding dataset for <code>$0.01 USDC</code> per call via <a href=\"/api/x402/funding\"><code>GET /api/x402/funding</code></a> on Base or Solana — no account required.</p>\n        </div>\n\n        <div class=\"card\" id=\"agentroute-exec\">\n          <div class=\"card-kicker\">1-Click Collateral Routing</div>\n          <h3>Execute Carry Hedge via AgentRoute</h3>\n          <p>Bridge USDC to Arbitrum (Hyperliquid/dYdX) or buy spot ETH/SOL hedges directly via non-custodial AgentRoute (0.25% route fee, zero signup).</p>\n          <div style=\"display:flex;flex-wrap:wrap;gap:8px;margin-top:10px\">\n            <a class=\"btn ghost sm\" href=\"https://route.monis.dpdns.org/?mode=bridge&amp;fromChain=base&amp;toChain=arbitrum&amp;tokenIn=USDC&amp;amount=500&amp;src=funding\" target=\"_blank\" rel=\"noopener\">Bridge Base &rarr; Arb USDC &rarr;</a>\n            <a class=\"btn ghost sm\" href=\"https://route.monis.dpdns.org/?chain=arbitrum&amp;tokenIn=USDC&amp;tokenOut=WETH&amp;amount=500&amp;src=funding\" target=\"_blank\" rel=\"noopener\">Swap Arb USDC &rarr; WETH &rarr;</a>\n            <a class=\"btn ghost sm\" href=\"https://route.monis.dpdns.org/?chain=solana&amp;tokenIn=USDC&amp;tokenOut=SOL&amp;amount=500&amp;src=funding\" target=\"_blank\" rel=\"noopener\">Swap USDC &rarr; SOL &rarr;</a>\n          </div>\n        </div>\n      </aside>\n    </section>\n  </main>\n\n  <footer>\n    <div class=\"wrap\">\n      <div class=\"foot-inner\">\n        <div class=\"foot-links\">\n          <a href=\"https://glama.ai/mcp/connectors/io.github.adityawirawan002/funding-radar\" rel=\"noopener\">Glama MCP</a>\n          <a href=\"https://sharp.monis.dpdns.org\" rel=\"noopener\">Sharp</a>\n          <a href=\"https://route.monis.dpdns.org\" rel=\"noopener\">AgentRoute</a>\n          <a href=\"https://tools.monis.dpdns.org\" rel=\"noopener\">MoniTools</a>\n        </div>\n        <div class=\"foot-links\">\n          <a href=\"/api/health\">Health</a>\n          <a href=\"/openapi.json\">OpenAPI</a>\n          <a href=\"/server.json\">server.json</a>\n          <a href=\"/.well-known/mcp.json\">MCP</a>\n          <a href=\"/llms.txt\">llms.txt</a>\n        </div>\n      </div>\n      <div class=\"foot-note\">\n        FundingRadar v1.0.0 — Read-only perpetual funding analytics across public exchange endpoints. Est. Net APR amortizes conservative 2× round-trip taker fees over a 7-day holding period. Not financial advice; no custody or order execution.\n      </div>\n    </div>\n  </footer>\n\n  <div class=\"modal-backdrop\" id=\"modal\" hidden role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"modal-title\">\n    <div class=\"modal\">\n      <div class=\"modal-head\">\n        <h3 id=\"modal-title\">Activate FundingRadar Pro</h3>\n        <button class=\"close-btn\" type=\"button\" data-action=\"close-modal\" aria-label=\"Close\">×</button>\n      </div>\n      <div class=\"plan-grid\">\n        <button type=\"button\" class=\"plan-tile modal-plan\" data-plan=\"pass7\">\n          <div class=\"plan-price\">$9 USDC</div>\n          <div class=\"plan-term\">7-Day Pass</div>\n        </button>\n        <button type=\"button\" class=\"plan-tile modal-plan featured selected\" data-plan=\"pro30\">\n          <div class=\"plan-price\">$25 USDC</div>\n          <div class=\"plan-term\">30-Day Pro</div>\n        </button>\n      </div>\n\n      <div class=\"seg\" style=\"margin-bottom:10px\" role=\"group\" aria-label=\"Payment network\">\n        <button type=\"button\" class=\"active\" data-chain=\"base\">Base USDC</button>\n        <button type=\"button\" data-chain=\"solana\">Solana USDC</button>\n      </div>\n\n      <div class=\"field\">\n        <label for=\"payer-input\">Your Sender Wallet (Optional — locks checkout)</label>\n        <input id=\"payer-input\" type=\"text\" placeholder=\"Optional: 0x... (Base) or base58 pubkey (Solana)\">\n      </div>\n      <button class=\"btn primary\" style=\"width:100%;margin-bottom:10px\" type=\"button\" id=\"checkout-btn\" data-action=\"create-checkout\">1. Generate Exact Checkout Amount</button>\n\n      <div id=\"checkout-step2\" hidden style=\"border:1px solid var(--line);border-radius:10px;padding:10px;margin-bottom:10px;background:rgba(52,211,153,.04)\">\n        <div style=\"font-family:var(--mono);font-size:10px;color:var(--emerald);margin-bottom:6px;letter-spacing:.08em\">STEP 2 — SEND EXACT 6-DECIMAL USDC</div>\n        <div class=\"addr-box\" style=\"margin-bottom:8px\">\n          <span class=\"addr-text\" id=\"checkout-amount\" style=\"color:var(--emerald);font-weight:700\">—</span>\n          <button class=\"btn ghost sm\" type=\"button\" data-action=\"copy-amount\">Copy Amount</button>\n        </div>\n        <div style=\"font-family:var(--mono);font-size:10px;color:var(--muted)\" id=\"chain-hint\">\n          Send the exact 6-decimal USDC amount on Base (ERC-20 0x8335…2913) to:\n        </div>\n        <div class=\"addr-box\">\n          <span class=\"addr-text\" id=\"pay-address\">0x9FEBfE0faE405d8A150E4734bf65B02565B28D3C</span>\n          <button class=\"btn ghost sm\" type=\"button\" data-action=\"copy-pay\">Copy</button>\n        </div>\n        <div style=\"font-family:var(--mono);font-size:10px;color:var(--muted);margin-top:4px\" id=\"checkout-meta\"></div>\n        <div style=\"display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;align-items:center\">\n          <button id=\"wallet-pay-btn\" class=\"btn primary sm\" type=\"button\" data-action=\"wallet-pay\" style=\"flex:1 1 auto\">Pay Exact USDC with Wallet (1-Click)</button>\n          <a id=\"wallet-deeplink\" class=\"btn ghost sm\" href=\"#\" rel=\"noopener\" style=\"text-decoration:none\">Mobile Wallet</a>\n        </div>\n      </div>\n\n      <div class=\"field\">\n        <label for=\"tx-input\">2. Paste Transaction Hash / Signature</label>\n        <input id=\"tx-input\" type=\"text\" placeholder=\"0x... (Base) or base58 signature (Solana)\">\n      </div>\n      <button class=\"btn primary\" style=\"width:100%\" type=\"button\" id=\"activate-btn\" data-action=\"activate\">2. Verify Exact Payment &amp; Mint Key</button>\n      <div id=\"activate-msg\" class=\"msg\" hidden></div>\n\n      <div id=\"minted-box\" hidden style=\"margin-top:12px\">\n        <div style=\"font-family:var(--mono);font-size:10px;color:var(--emerald);margin-bottom:4px\">YOUR PRO KEY (SAVE THIS)</div>\n        <div class=\"code-box\" id=\"key-output\"></div>\n        <button class=\"btn ghost sm\" type=\"button\" data-action=\"copy-key\">Copy Key</button>\n      </div>\n\n      <div class=\"divider\"></div>\n      <div class=\"field\">\n        <label for=\"existing-key-input\">Already have a key?</label>\n        <input id=\"existing-key-input\" type=\"text\" placeholder=\"funding_...\">\n      </div>\n      <button class=\"btn ghost\" style=\"width:100%\" type=\"button\" data-action=\"use-key\">Unlock Dashboard with Key</button>\n    </div>\n  </div>\n\n  <script>\n    (() => {\n      const $ = (sel) => document.querySelector(sel);\n      const $$ = (sel) => Array.from(document.querySelectorAll(sel));\n      const STORAGE_KEY = \"funding_radar_pro_key\";\n      const CHECKOUT_STORAGE_KEY = \"funding_radar_checkout_v1\";\n      const PAY_CONFIG = {\n        base: {\n          address: \"0x9FEBfE0faE405d8A150E4734bf65B02565B28D3C\",\n          hint: \"Send the exact 6-decimal USDC amount on Base (ERC-20 0x833589fC…2913) to:\"\n        },\n        solana: {\n          address: \"AWLoj1kvKdq5BGWVa4BVhUyyp7RUpwYDBS6sfUdHa8DA\",\n          hint: \"Send the exact 6-decimal SPL USDC amount on Solana (EPjFWdd5…TDt1v) to:\"\n        }\n      };\n\n      function loadStoredCheckout() {\n        try {\n          const raw = localStorage.getItem(CHECKOUT_STORAGE_KEY);\n          if (!raw) return null;\n          const parsed = JSON.parse(raw);\n          if (\n            parsed &&\n            typeof parsed.checkoutToken === \"string\" &&\n            Number(parsed.expiresAtUnix || 0) > Math.floor(Date.now() / 1000)\n          ) {\n            return parsed;\n          }\n          localStorage.removeItem(CHECKOUT_STORAGE_KEY);\n        } catch {\n          /* ignore */\n        }\n        return null;\n      }\n\n      const state = {\n        key: localStorage.getItem(STORAGE_KEY) || \"\",\n        checkout: loadStoredCheckout(),\n        plan: \"pro30\",\n        dexOnly: false,\n        minOiUsd: 500000,\n        symbol: \"\",\n        chain: \"base\",\n        expanded: null,\n        detailCache: new Map(),\n        opportunities: [],\n        timer: null\n      };\n\n      function esc(v) {\n        return String(v ?? \"\")\n          .replace(/&/g, \"&amp;\")\n          .replace(/</g, \"&lt;\")\n          .replace(/>/g, \"&gt;\")\n          .replace(/\"/g, \"&quot;\");\n      }\n\n      function fmtUsd(n) {\n        const v = Number(n || 0);\n        if (v >= 1e9) return \"$\" + (v / 1e9).toFixed(2) + \"B\";\n        if (v >= 1e6) return \"$\" + (v / 1e6).toFixed(2) + \"M\";\n        if (v >= 1e3) return \"$\" + (v / 1e3).toFixed(1) + \"K\";\n        return \"$\" + v.toFixed(0);\n      }\n\n      function fmtApr(n) {\n        const v = Number(n || 0);\n        return (v > 0 ? \"+\" : \"\") + v.toFixed(1) + \"%\";\n      }\n\n      function fmtPrice(p) {\n        const v = Number(p || 0);\n        if (!v) return \"\";\n        if (v >= 1000) return \"$\" + v.toLocaleString(undefined, { maximumFractionDigits: 1 });\n        if (v >= 1) return \"$\" + v.toFixed(3);\n        return \"$\" + v.toFixed(5);\n      }\n\n      function buildQuery() {\n        const q = new URLSearchParams();\n        if (state.dexOnly) q.set(\"dexOnly\", \"true\");\n        q.set(\"minOiUsd\", String(state.minOiUsd));\n        if (state.symbol.trim()) q.set(\"symbol\", state.symbol.trim().toUpperCase());\n        return q.toString();\n      }\n\n      function syncProUi() {\n        const hasKey = Boolean(state.key);\n        $(\"#pro-chip\").classList.toggle(\"on\", hasKey);\n        $(\"#signout-btn\").hidden = !hasKey;\n        $(\"#csv-btn\").hidden = !hasKey;\n        $(\"#alerts-card\").hidden = !hasKey;\n        $(\"#tier-status\").textContent = hasKey\n          ? \"Pro Active · Top 100 + Full Matrix\"\n          : \"Free Tier · Top 12 Spreads\";\n      }\n\n      function renderVenues(venueHealth) {\n        const el = $(\"#venues\");\n        if (!Array.isArray(venueHealth) || !venueHealth.length) return;\n        el.innerHTML = venueHealth\n          .map(\n            (v) =>\n              `<span class=\"venue-pill ${v.live ? \"live\" : \"\"} ${v.type === \"dex\" ? \"dex\" : \"\"}\">` +\n              `<span class=\"v-dot\"></span>` +\n              `<span>${esc(v.label)}</span>` +\n              `<span class=\"v-tag\">${esc(v.type)}</span>` +\n              `<span>${v.live ? v.markets : \"offline\"}</span>` +\n              `</span>`\n          )\n          .join(\"\");\n      }\n\n      function renderDetailHtml(opp, coinDetail) {\n        const ratesMap = opp.ratesByVenue || coinDetail?.ratesByVenue || null;\n        if (!ratesMap) {\n          return `<div class=\"detail-box\"><div class=\"detail-head\"><span>Loading per-venue breakdown…</span></div></div>`;\n        }\n        const rates = Object.values(ratesMap).sort((a, b) => b.apr - a.apr);\n        const cards = rates\n          .map((r) => {\n            const cls = r.apr >= 0 ? \"apr-pos\" : \"apr-neg\";\n            return (\n              `<div class=\"v-card\">` +\n              `<div class=\"v-card-top\"><span>${esc(r.label || r.venue)}</span><span>${esc(r.intervalHours)}h · ${esc(String(r.type || \"\").toUpperCase())}</span></div>` +\n              `<div class=\"v-card-apr ${cls}\">${fmtApr(r.apr)} APR</div>` +\n              `<div class=\"v-card-raw\">Raw ${(Number(r.rate) * 100).toFixed(4)}% · ${esc(r.takerFeeBps)} bps</div>` +\n              `</div>`\n            );\n          })\n          .join(\"\");\n        const be = opp.breakevenDays != null ? `${opp.breakevenDays}d fee breakeven` : \"n/a\";\n        return (\n          `<div class=\"detail-box\">` +\n          `<div class=\"detail-head\">` +\n          `<span>${esc(opp.symbol)} Cross-Venue Funding Matrix (${rates.length} live venues)</span>` +\n          `<span>${esc(be)} · HL OI ${fmtUsd(opp.hlOpenInterestUsd)}</span>` +\n          `</div>` +\n          `<div class=\"venue-grid\">${cards}</div>` +\n          `</div>`\n        );\n      }\n\n      function renderTable() {\n        const body = $(\"#matrix-body\");\n        const list = state.opportunities;\n        if (!list.length) {\n          body.innerHTML =\n            `<tr><td colspan=\"6\" class=\"state-box\"><strong>No matching spreads</strong>Try lowering the OI floor or clearing the symbol filter.</td></tr>`;\n          return;\n        }\n        const rows = [];\n        for (const o of list) {\n          const scoreCls = o.arbScore >= 75 ? \"hi\" : o.arbScore >= 50 ? \"mid\" : \"\";\n          const netCls = o.netSpreadApr >= 0 ? \"pos\" : \"neg\";\n          const shortCls = o.shortApr >= 0 ? \"apr-pos\" : \"apr-neg\";\n          const longCls = o.longApr >= 0 ? \"apr-pos\" : \"apr-neg\";\n          rows.push(\n            `<tr class=\"row-main\" data-symbol=\"${esc(o.symbol)}\">` +\n              `<td><div class=\"sym-cell\"><span class=\"sym-name\">${esc(o.symbol)}</span>` +\n              `<span class=\"sym-sub\">${fmtUsd(o.hlOpenInterestUsd)} OI${o.markPrice ? \" · \" + fmtPrice(o.markPrice) : \"\"}</span></div></td>` +\n              `<td><div class=\"leg\"><span class=\"leg-venue\"><span class=\"leg-badge short\">Short</span>${esc(o.shortVenueLabel)}</span>` +\n              `<span class=\"leg-apr ${shortCls}\">${fmtApr(o.shortApr)} (${esc(o.shortIntervalHours)}h)</span></div></td>` +\n              `<td><div class=\"leg\"><span class=\"leg-venue\"><span class=\"leg-badge long\">Long</span>${esc(o.longVenueLabel)}</span>` +\n              `<span class=\"leg-apr ${longCls}\">${fmtApr(o.longApr)} (${esc(o.longIntervalHours)}h)</span></div></td>` +\n              `<td class=\"num\"><span class=\"spread-gross\">${o.grossSpreadApr.toFixed(1)}%</span>` +\n              `<span class=\"sub-metric\">gross/yr</span></td>` +\n              `<td class=\"num\"><span class=\"spread-net ${netCls}\">${o.netSpreadApr.toFixed(1)}%</span>` +\n              `<span class=\"sub-metric\">${o.breakevenDays != null ? o.breakevenDays + \"d b/e\" : \"7d net\"}</span></td>` +\n              `<td class=\"num\"><span class=\"score-pill ${scoreCls}\">${o.arbScore}</span>` +\n              `<span class=\"sub-metric\">${o.venuesCount} venues</span></td>` +\n            `</tr>`\n          );\n          if (state.expanded === o.symbol) {\n            const cached = state.detailCache.get(o.symbol);\n            rows.push(\n              `<tr class=\"row-detail\"><td colspan=\"6\">${renderDetailHtml(o, cached)}</td></tr>`\n            );\n          }\n        }\n        body.innerHTML = rows.join(\"\");\n      }\n\n      async function loadCoinDetail(symbol) {\n        if (state.detailCache.has(symbol)) return;\n        try {\n          const res = await fetch(\"/mcp\", {\n            method: \"POST\",\n            headers: { \"content-type\": \"application/json\" },\n            body: JSON.stringify({\n              jsonrpc: \"2.0\",\n              id: 1,\n              method: \"tools/call\",\n              params: { name: \"get_symbol_funding_rates\", arguments: { symbol } }\n            })\n          });\n          const data = await res.json();\n          const sc = data?.result?.structuredContent;\n          if (sc && sc.ratesByVenue) {\n            state.detailCache.set(symbol, sc);\n            if (state.expanded === symbol) renderTable();\n          }\n        } catch {\n          /* non-fatal */\n        }\n      }\n\n      async function load() {\n        const qs = buildQuery();\n        const endpoint = state.key ? `/api/pro/opportunities?${qs}` : `/api/opportunities?${qs}`;\n        const headers = state.key ? { authorization: `Bearer ${state.key}` } : {};\n        $(\"#feed-status\").textContent = \"Refreshing live venue feeds…\";\n        try {\n          let res = await fetch(endpoint, { headers });\n          if (res.status === 401 && state.key) {\n            state.key = \"\";\n            localStorage.removeItem(STORAGE_KEY);\n            syncProUi();\n            res = await fetch(`/api/opportunities?${qs}`);\n          }\n          const data = await res.json();\n          if (!res.ok || !data.ok) {\n            throw new Error(data.message || `HTTP ${res.status}`);\n          }\n          state.opportunities = data.opportunities || [];\n          const st = data.stats || {};\n          $(\"#kpi-top-apr\").textContent = st.topSpreadApr ? `${Number(st.topSpreadApr).toFixed(1)}%` : \"0.0%\";\n          $(\"#kpi-top-sym\").textContent = st.topSymbol || \"—\";\n          $(\"#kpi-liquid-pairs\").textContent = String(state.dexOnly ? st.liquidDexPairs ?? 0 : st.liquidPairs ?? 0);\n          $(\"#kpi-venues\").textContent = `${st.venuesLive || 0} / ${st.venuesConfigured || 8}`;\n          $(\"#live-count\").textContent = `${st.venuesLive || 0} VENUES LIVE`;\n          renderVenues(data.venueHealth);\n          const ts = data.fetchedAt ? new Date(data.fetchedAt).toLocaleTimeString() : \"now\";\n          $(\"#feed-status\").textContent = `Showing ${data.count} of ${data.totalMatched} matched · Updated ${ts}`;\n          renderTable();\n        } catch (err) {\n          $(\"#feed-status\").textContent = `Feed error: ${err.message}`;\n          $(\"#matrix-body\").innerHTML =\n            `<tr><td colspan=\"6\" class=\"state-box\"><strong>Could not load live spreads</strong>${esc(err.message)}</td></tr>`;\n        }\n      }\n\n      function saveCheckout(intent) {\n        state.checkout = intent;\n        if (intent) {\n          localStorage.setItem(CHECKOUT_STORAGE_KEY, JSON.stringify(intent));\n        } else {\n          localStorage.removeItem(CHECKOUT_STORAGE_KEY);\n        }\n        renderCheckout();\n      }\n\n      const BASE_USDC_CONTRACT = \"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913\";\n      const SOLANA_USDC_MINT = \"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v\";\n      const EVM_USDC_CONFIG = {\n        base: {\n          chainId: \"0x2105\",\n          eip681ChainId: 8453,\n          chainName: \"Base\",\n          usdcContract: BASE_USDC_CONTRACT,\n          rpcUrls: [\"https://mainnet.base.org\"],\n          blockExplorerUrls: [\"https://basescan.org\"],\n          hint: PAY_CONFIG.base.hint\n        },\n        arbitrum: {\n          chainId: \"0xa4b1\",\n          eip681ChainId: 42161,\n          chainName: \"Arbitrum One\",\n          usdcContract: \"0xaf88d065e77c8cC2239327C5EDb3A432268e5831\",\n          rpcUrls: [\"https://arb1.arbitrum.io/rpc\"],\n          blockExplorerUrls: [\"https://arbiscan.io\"],\n          hint: \"Send the exact 6-decimal USDC amount on Arbitrum One (ERC-20 0xaf88d065…5831) to:\"\n        }\n      };\n      const CONFIGURED_RECEIVERS = {\n        base: PAY_CONFIG.base.address,\n        arbitrum: PAY_CONFIG.base.address,\n        solana: PAY_CONFIG.solana.address\n      };\n      function encodeErc20Transfer(toAddr, amountMicros) {\n        const cleanTo = String(toAddr || \"\").replace(/^0x/i, \"\").toLowerCase().padStart(64, \"0\");\n        const amtHex = BigInt(amountMicros).toString(16).padStart(64, \"0\");\n        return \"0xa9059cbb\" + cleanTo + amtHex;\n      }\n      function buildWalletDeepLink(c) {\n        const receiver = c?.receiver || c?.receiverAddress || CONFIGURED_RECEIVERS[c?.chain] || \"\";\n        if (!c || !receiver) return \"#\";\n        const evm = EVM_USDC_CONFIG[c.chain];\n        if (evm && c.exactAmountMicros) {\n          return `ethereum:${c.usdcContract || evm.usdcContract}@${evm.eip681ChainId}/transfer?address=${encodeURIComponent(receiver)}&uint256=${encodeURIComponent(String(c.exactAmountMicros))}`;\n        }\n        if (c.chain === \"solana\" && c.exactAmountUsdc) {\n          return `solana:${encodeURIComponent(receiver)}?amount=${encodeURIComponent(String(c.exactAmountUsdc))}&spl-token=${SOLANA_USDC_MINT}&label=FundingRadar%20Pro`;\n        }\n        return \"#\";\n      }\n\n      const SOLANA_TOKEN_PROGRAM = \"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA\";\n      const SOLANA_PREP_ENDPOINT = \"https://monitor.monis.dpdns.org/api/solana/pay-prep\";\n      const B58_ALPHA = \"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz\";\n      const B58_IDX = {};\n      for (let i = 0; i < B58_ALPHA.length; i++) B58_IDX[B58_ALPHA[i]] = i;\n      function b58Decode(str, expectedLen) {\n        const bytes = [0];\n        for (let idx = 0; idx < str.length; idx++) {\n          const val = B58_IDX[str[idx]];\n          if (val === undefined) throw new Error(\"Invalid base58 address.\");\n          let carry = val;\n          for (let j = 0; j < bytes.length; j++) {\n            carry += bytes[j] * 58;\n            bytes[j] = carry & 255;\n            carry >>= 8;\n          }\n          while (carry > 0) { bytes.push(carry & 255); carry >>= 8; }\n        }\n        for (let idx = 0; idx < str.length && str[idx] === \"1\"; idx++) bytes.push(0);\n        bytes.reverse();\n        const out = new Uint8Array(bytes);\n        if (expectedLen && out.length !== expectedLen) {\n          if (out.length < expectedLen) {\n            const padded = new Uint8Array(expectedLen);\n            padded.set(out, expectedLen - out.length);\n            return padded;\n          }\n          throw new Error(\"Invalid Solana key length.\");\n        }\n        return out;\n      }\n      function b58Encode(bytes) {\n        const digits = [0];\n        for (let i = 0; i < bytes.length; i++) {\n          let carry = bytes[i];\n          for (let j = 0; j < digits.length; j++) {\n            carry += digits[j] << 8;\n            digits[j] = carry % 58;\n            carry = Math.floor(carry / 58);\n          }\n          while (carry > 0) { digits.push(carry % 58); carry = Math.floor(carry / 58); }\n        }\n        let out = \"\";\n        for (let i = 0; i < bytes.length && bytes[i] === 0; i++) out += \"1\";\n        for (let j = digits.length - 1; j >= 0; j--) out += B58_ALPHA[digits[j]];\n        return out;\n      }\n      function buildSolanaUsdcTx(payer, payerAta, receiverAta, blockhash, amountMicros) {\n        const amt = BigInt(amountMicros);\n        const data = new Uint8Array(10);\n        data[0] = 12;\n        for (let i = 0; i < 8; i++) data[1 + i] = Number((amt >> BigInt(i * 8)) & 255n);\n        data[9] = 6;\n        const keyList = [\n          { key: payer, writable: true, signer: true },\n          { key: payerAta, writable: true, signer: false },\n          { key: receiverAta, writable: true, signer: false },\n          { key: SOLANA_USDC_MINT, writable: false, signer: false },\n          { key: SOLANA_TOKEN_PROGRAM, writable: false, signer: false }\n        ];\n        const uniq = [];\n        const idxMap = {};\n        for (let i = 0; i < keyList.length; i++) {\n          const k = keyList[i];\n          if (idxMap[k.key] === undefined) { idxMap[k.key] = uniq.length; uniq.push(k); }\n        }\n        let numRoUnsigned = 0;\n        for (let i = 0; i < uniq.length; i++) if (!uniq[i].signer && !uniq[i].writable) numRoUnsigned++;\n        const parts = [\n          new Uint8Array([1]),\n          new Uint8Array(64),\n          new Uint8Array([1, 0, numRoUnsigned]),\n          new Uint8Array([uniq.length])\n        ];\n        for (let i = 0; i < uniq.length; i++) parts.push(b58Decode(uniq[i].key, 32));\n        parts.push(b58Decode(blockhash, 32));\n        parts.push(new Uint8Array([1]));\n        parts.push(new Uint8Array([idxMap[SOLANA_TOKEN_PROGRAM]]));\n        parts.push(new Uint8Array([4, idxMap[payerAta], idxMap[SOLANA_USDC_MINT], idxMap[receiverAta], idxMap[payer]]));\n        parts.push(new Uint8Array([10]));\n        parts.push(data);\n        let total = 0;\n        for (let i = 0; i < parts.length; i++) total += parts[i].length;\n        const tx = new Uint8Array(total);\n        let off = 0;\n        for (let i = 0; i < parts.length; i++) { tx.set(parts[i], off); off += parts[i].length; }\n        return tx;\n      }\n      function getSolanaProvider() {\n        if (window.phantom && window.phantom.solana && window.phantom.solana.isPhantom) return window.phantom.solana;\n        if (window.solflare && window.solflare.isSolflare) return window.solflare;\n        if (window.backpack && window.backpack.solana) return window.backpack.solana;\n        if (window.solana && (window.solana.isPhantom || typeof window.solana.connect === \"function\")) return window.solana;\n        return null;\n      }\n      async function sendSolanaUsdcCheckout(c, setStatus) {\n        const provider = getSolanaProvider();\n        if (!provider) {\n          setStatus(\"No injected Solana wallet detected (Phantom / Solflare / Backpack). Use Open in Mobile Wallet or send manually and paste the signature below.\", true);\n          return;\n        }\n        const btn = $(\"#wallet-pay-btn\");\n        btn.disabled = true;\n        setStatus(\"Connecting Solana wallet…\", false);\n        try {\n          const conn = await provider.connect();\n          const pk = (conn && conn.publicKey) || provider.publicKey;\n          const payer = pk && typeof pk.toString === \"function\" ? pk.toString() : String(pk || \"\");\n          if (!payer) throw new Error(\"No Solana wallet account selected.\");\n          setStatus(\"Preparing exact \" + c.exactAmountUsdc + \" SPL USDC transfer…\", false);\n          const prepRes = await fetch(SOLANA_PREP_ENDPOINT + \"?payer=\" + encodeURIComponent(payer));\n          const prep = await prepRes.json();\n          if (!prepRes.ok || !prep.ok) throw new Error(prep.message || \"Failed to prepare Solana transaction.\");\n          if (!prep.payerAta || BigInt(prep.payerBalanceMicros || \"0\") < BigInt(c.exactAmountMicros)) {\n            const haveUsdc = (Number(prep.payerBalanceMicros || \"0\") / 1e6).toFixed(6);\n            throw new Error(\"Insufficient Solana USDC balance (\" + haveUsdc + \" USDC found; need \" + c.exactAmountUsdc + \" USDC).\");\n          }\n          const txBytes = buildSolanaUsdcTx(payer, prep.payerAta, prep.receiverAta, prep.blockhash, c.exactAmountMicros);\n          const b58Tx = b58Encode(txBytes);\n          setStatus(\"Confirm the exact \" + c.exactAmountUsdc + \" USDC transfer in Phantom / Solflare…\", false);\n          let sendRes;\n          if (typeof provider.request === \"function\") {\n            sendRes = await provider.request({ method: \"signAndSendTransaction\", params: { message: b58Tx } });\n          } else if (typeof provider.signAndSendTransaction === \"function\") {\n            sendRes = await provider.signAndSendTransaction({ serialize: () => txBytes });\n          } else {\n            throw new Error(\"Connected Solana wallet does not support signAndSendTransaction.\");\n          }\n          const sig = typeof sendRes === \"string\" ? sendRes : String((sendRes && sendRes.signature) || \"\");\n          if (!sig) throw new Error(\"Solana transaction signature was not returned.\");\n          $(\"#tx-input\").value = sig;\n          if (c.externalHandoff || !c.checkoutToken) {\n            setStatus(\"Solana USDC transfer sent (\" + sig + \")! Copy this signature and paste it back into your IDE extension to activate Pro.\", false);\n            try { await navigator.clipboard.writeText(sig); } catch {}\n          } else {\n            setStatus(\"Solana transfer broadcast (\" + sig.slice(0, 14) + \"…). Waiting ~5s for confirmation to auto-activate…\", false);\n            await new Promise((r) => setTimeout(r, 5000));\n            await activate();\n          }\n        } catch (err) {\n          setStatus(err && err.message ? err.message : String(err), true);\n        } finally {\n          btn.disabled = false;\n        }\n      }\n\n      async function payWithWallet() {\n        const c = state.checkout;\n        const msg = $(\"#activate-msg\");\n        if (c && c.chain === \"solana\") {\n          return sendSolanaUsdcCheckout(c, (text, isErr) => { msg.hidden = false; msg.className = isErr ? \"msg err\" : \"msg ok\"; msg.textContent = text; });\n        }\n        const evm = c ? EVM_USDC_CONFIG[c.chain] : null;\n        if (!c || !evm) return;\n        const eth = window.ethereum;\n        if (!eth || typeof eth.request !== \"function\") {\n          msg.hidden = false;\n          msg.className = \"msg err\";\n          msg.textContent = \"No injected EVM wallet found (MetaMask / Rabby / Coinbase Wallet). Use Mobile Wallet or send manually and paste the txHash below.\";\n          return;\n        }\n        const btn = $(\"#wallet-pay-btn\");\n        btn.disabled = true;\n        msg.hidden = false;\n        msg.className = \"msg\";\n        msg.textContent = `Connecting wallet and switching to ${evm.chainName}…`;\n        try {\n          const accounts = await eth.request({ method: \"eth_requestAccounts\" });\n          const from = accounts && accounts[0];\n          if (!from) throw new Error(\"No wallet account selected.\");\n          try {\n            await eth.request({ method: \"wallet_switchEthereumChain\", params: [{ chainId: evm.chainId }] });\n          } catch (swErr) {\n            if (swErr && (swErr.code === 4902 || String(swErr.message || \"\").includes(\"Unrecognized chain\"))) {\n              await eth.request({\n                method: \"wallet_addEthereumChain\",\n                params: [{ chainId: evm.chainId, chainName: evm.chainName, rpcUrls: evm.rpcUrls, blockExplorerUrls: evm.blockExplorerUrls, nativeCurrency: { name: \"Ether\", symbol: \"ETH\", decimals: 18 } }]\n              });\n            } else throw swErr;\n          }\n          const receiver = c.receiver || c.receiverAddress || CONFIGURED_RECEIVERS[c.chain];\n          const dataHex = encodeErc20Transfer(receiver, c.exactAmountMicros);\n          msg.textContent = `Confirm the exact ${c.exactAmountUsdc} USDC transfer in your wallet…`;\n          const txHash = await eth.request({\n            method: \"eth_sendTransaction\",\n            params: [{ from, to: c.usdcContract || evm.usdcContract, data: dataHex, value: \"0x0\" }]\n          });\n          if (!txHash) throw new Error(\"Transaction hash was not returned.\");\n          $(\"#tx-input\").value = txHash;\n          msg.textContent = c.externalHandoff\n            ? `Transfer broadcast (${txHash.slice(0, 12)}…). Waiting for confirmation…`\n            : `Transfer broadcast (${txHash.slice(0, 12)}…). Waiting for confirmation to auto-activate…`;\n          const deadline = Date.now() + 45000;\n          while (Date.now() < deadline) {\n            const receipt = await eth.request({ method: \"eth_getTransactionReceipt\", params: [txHash] });\n            if (receipt && receipt.blockNumber) {\n              if (receipt.status === \"0x0\") throw new Error(`USDC transfer reverted on ${evm.chainName}.`);\n              break;\n            }\n            await new Promise((r) => setTimeout(r, 2000));\n          }\n          if (c.externalHandoff || !c.checkoutToken) {\n            msg.hidden = false;\n            msg.className = \"msg ok\";\n            msg.textContent = `Transfer sent (${txHash})! Copy this txHash and paste it back into your IDE extension to activate Pro.`;\n          } else {\n            await activate();\n          }\n        } catch (err) {\n          msg.hidden = false;\n          msg.className = \"msg err\";\n          msg.textContent = err?.message || String(err);\n        } finally {\n          btn.disabled = false;\n        }\n      }\n      function renderCheckout() {\n        const box = $(\"#checkout-step2\");\n        const active =\n          state.checkout &&\n          Number(state.checkout.expiresAtUnix || 0) > Math.floor(Date.now() / 1000)\n            ? state.checkout\n            : null;\n        if (!active) {\n          box.hidden = true;\n          return;\n        }\n        box.hidden = false;\n        $(\"#checkout-amount\").textContent = `${active.exactAmountUsdc} USDC`;\n        $(\"#pay-address\").textContent = active.receiver || active.receiverAddress || CONFIGURED_RECEIVERS[active.chain] || \"\";\n        $(\"#chain-hint\").textContent = EVM_USDC_CONFIG[active.chain]?.hint || PAY_CONFIG[active.chain]?.hint || \"\";\n        const expText = active.externalHandoff\n          ? \"Active IDE quote\"\n          : (active.expiresAt ? new Date(active.expiresAt).toLocaleTimeString() : \"\");\n        const payerInfo = active.payerAddress ? ` · Sender ${active.payerAddress.slice(0, 8)}…` : \"\";\n        $(\"#checkout-meta\").textContent = active.externalHandoff\n          ? `Intent ${active.intentId} · ${active.chain} · Plan ${active.plan} · ${expText}`\n          : `Intent ${active.intentId} · Plan ${active.plan}${payerInfo} · Expires ${expText}`;\n        const wBtn = $(\"#wallet-pay-btn\");\n        if (wBtn) {\n          const evm = EVM_USDC_CONFIG[active.chain];\n          const isSol = active.chain === \"solana\";\n          wBtn.hidden = !evm && !isSol;\n          if (evm) wBtn.textContent = `Pay ${active.exactAmountUsdc} USDC via Wallet (${evm.chainName})`;\n          else if (isSol) wBtn.textContent = `Pay ${active.exactAmountUsdc} USDC via Phantom / Solflare (Solana)`;\n        }\n        const dl = $(\"#wallet-deeplink\");\n        if (dl) {\n          const href = buildWalletDeepLink(active);\n          dl.href = href;\n          dl.hidden = href === \"#\";\n        }\n      }\n\n      function openModal(planId) {\n        if (planId) {\n          state.plan = planId === \"pass7\" ? \"pass7\" : \"pro30\";\n          $$(\".modal-plan\").forEach((el) => el.classList.toggle(\"selected\", el.dataset.plan === state.plan));\n        } else if (state.checkout?.plan) {\n          state.plan = state.checkout.plan === \"pass7\" || state.checkout.plan === \"7d\" ? \"pass7\" : \"pro30\";\n          $$(\".modal-plan\").forEach((el) => el.classList.toggle(\"selected\", el.dataset.plan === state.plan));\n        }\n        if (state.checkout?.chain === \"base\" || state.checkout?.chain === \"solana\") {\n          setChain(state.checkout.chain, { keepCheckout: true });\n        }\n        renderCheckout();\n        $(\"#modal\").hidden = false;\n      }\n\n      function applyIdeCheckoutHandoff() {\n        try {\n          const qp = new URLSearchParams(window.location.search);\n          const qChain = (qp.get(\"payChain\") || \"\").trim().toLowerCase();\n          const rawMicros = (qp.get(\"payMicros\") || \"\").trim();\n          if (!qChain || !rawMicros) return;\n          if (qChain !== \"base\" && qChain !== \"arbitrum\" && qChain !== \"solana\") return;\n          if (!/^\\d+$/.test(rawMicros)) return;\n          const qMicros = Number(rawMicros);\n          if (!Number.isSafeInteger(qMicros) || qMicros <= 0 || qMicros > 1000000000000) return;\n          const expectedReceiver = CONFIGURED_RECEIVERS[qChain];\n          const qTo = (qp.get(\"payTo\") || \"\").trim();\n          if (qTo) {\n            const match = qChain === \"solana\"\n              ? qTo === expectedReceiver\n              : qTo.toLowerCase() === expectedReceiver.toLowerCase();\n            if (!match) return;\n          }\n          const rawAmount = (qp.get(\"payAmount\") || \"\").trim();\n          const derivedAmount = (qMicros / 1e6).toFixed(6);\n          const exactAmountUsdc = /^\\d+(?:\\.\\d{1,6})?$/.test(rawAmount) && Math.abs(Number(rawAmount) - qMicros / 1e6) < 1e-7\n            ? rawAmount\n            : derivedAmount;\n          const qPlan = (qp.get(\"payPlan\") || \"7d\").trim().slice(0, 32) || \"7d\";\n          const qIntent = (qp.get(\"payIntent\") || \"ide_handoff\").trim().slice(0, 64) || \"ide_handoff\";\n          const uiPlan = qPlan === \"pass7\" || qPlan === \"7d\" ? \"pass7\" : \"pro30\";\n          state.plan = uiPlan;\n          $$(\".modal-plan\").forEach((el) => el.classList.toggle(\"selected\", el.dataset.plan === state.plan));\n          state.checkout = {\n            intentId: qIntent,\n            checkoutToken: \"\",\n            chain: qChain,\n            plan: qPlan,\n            receiver: expectedReceiver,\n            receiverAddress: expectedReceiver,\n            usdcContract: EVM_USDC_CONFIG[qChain]?.usdcContract || \"\",\n            exactAmountMicros: qMicros,\n            exactAmountUsdc,\n            expiresAt: \"Active IDE quote\",\n            expiresAtUnix: Math.floor(Date.now() / 1000) + 1800,\n            externalHandoff: true\n          };\n          if (qChain === \"base\" || qChain === \"solana\") setChain(qChain, { keepCheckout: true });\n          renderCheckout();\n          $(\"#modal\").hidden = false;\n          const msg = $(\"#activate-msg\");\n          if (msg) {\n            msg.hidden = false;\n            msg.className = \"msg ok\";\n            msg.textContent = \"IDE quote loaded! Click 'Pay Exact USDC via Wallet' above, then paste the resulting txHash back into your IDE extension to activate.\";\n          }\n          setTimeout(() => $(\"#checkout-step2\")?.scrollIntoView({ behavior: \"smooth\", block: \"center\" }), 60);\n        } catch {\n          /* ignore malformed handoff params */\n        }\n      }\n      function closeModal() {\n        $(\"#modal\").hidden = true;\n      }\n      function setChain(chain, opts = {}) {\n        state.chain = chain === \"solana\" ? \"solana\" : \"base\";\n        $$(\"[data-chain]\").forEach((el) => el.classList.toggle(\"active\", el.dataset.chain === state.chain));\n        $(\"#pay-address\").textContent = PAY_CONFIG[state.chain].address;\n        $(\"#chain-hint\").textContent = PAY_CONFIG[state.chain].hint;\n        if (!opts.keepCheckout && state.checkout && state.checkout.chain !== state.chain) {\n          saveCheckout(null);\n        }\n      }\n\n      async function createCheckout() {\n        const msg = $(\"#activate-msg\");\n        const btn = $(\"#checkout-btn\");\n        const payerAddress = ($(\"#payer-input\").value || \"\").trim();\n        btn.disabled = true;\n        msg.hidden = true;\n        try {\n          const body = { chain: state.chain, plan: state.plan };\n          if (payerAddress) body.payerAddress = payerAddress;\n          const res = await fetch(\"/api/checkout\", {\n            method: \"POST\",\n            headers: { \"content-type\": \"application/json\" },\n            body: JSON.stringify(body)\n          });\n          const data = await res.json();\n          if (!res.ok || !data.ok) {\n            showMsg(msg, data.message || \"Could not create checkout session.\", false);\n            return;\n          }\n          saveCheckout(data);\n          showMsg(msg, `Checkout created: send exactly ${data.exactAmountUsdc} USDC on ${data.chain}, then paste the txHash below.`, true);\n        } catch (err) {\n          showMsg(msg, `Checkout request failed: ${err.message}`, false);\n        } finally {\n          btn.disabled = false;\n        }\n      }\n\n      async function copyText(text) {\n        try {\n          await navigator.clipboard.writeText(text);\n        } catch {\n          /* ignore clipboard errors */\n        }\n      }\n\n      function showMsg(el, text, isOk) {\n        el.textContent = text;\n        el.className = `msg ${isOk ? \"ok\" : \"err\"}`;\n        el.hidden = false;\n      }\n\n      async function activate() {\n        const txHash = ($(\"#tx-input\").value || \"\").trim();\n        const msg = $(\"#activate-msg\");\n        const btn = $(\"#activate-btn\");\n        if (!state.checkout?.checkoutToken) {\n          showMsg(msg, \"Step 1 required: click 'Generate Exact Checkout Amount' first.\", false);\n          return;\n        }\n        if (!txHash) {\n          showMsg(msg, \"Paste your Base tx hash (0x...) or Solana signature first.\", false);\n          return;\n        }\n        btn.disabled = true;\n        msg.hidden = true;\n        try {\n          const res = await fetch(\"/api/activate\", {\n            method: \"POST\",\n            headers: { \"content-type\": \"application/json\" },\n            body: JSON.stringify({\n              checkoutToken: state.checkout.checkoutToken,\n              chain: state.checkout.chain || state.chain,\n              txHash\n            })\n          });\n          const data = await res.json();\n          if (!res.ok || !data.ok) {\n            showMsg(msg, data.message || \"Verification failed.\", false);\n            return;\n          }\n          saveCheckout(null);\n          state.key = data.apiKey;\n          localStorage.setItem(STORAGE_KEY, data.apiKey);\n          $(\"#key-output\").textContent = data.apiKey;\n          $(\"#minted-box\").hidden = false;\n          showMsg(msg, `Unlocked ${data.plan} (${data.amountUsdc} USDC verified on ${data.chain}).`, true);\n          syncProUi();\n          load();\n          loadAlertsConfig();\n        } catch (err) {\n          showMsg(msg, `Activation request failed: ${err.message}`, false);\n        } finally {\n          btn.disabled = false;\n        }\n      }\n\n      function useExistingKey() {\n        const k = ($(\"#existing-key-input\").value || \"\").trim();\n        const msg = $(\"#activate-msg\");\n        if (!k.startsWith(\"funding_\")) {\n          showMsg(msg, \"Key must start with funding_...\", false);\n          return;\n        }\n        state.key = k;\n        localStorage.setItem(STORAGE_KEY, k);\n        syncProUi();\n        closeModal();\n        load();\n        loadAlertsConfig();\n      }\n\n      function signOut() {\n        state.key = \"\";\n        localStorage.removeItem(STORAGE_KEY);\n        syncProUi();\n        load();\n      }\n\n      async function downloadCsv() {\n        if (!state.key) return openModal();\n        try {\n          const res = await fetch(`/api/pro/opportunities?${buildQuery()}&format=csv`, {\n            headers: { authorization: `Bearer ${state.key}` }\n          });\n          if (!res.ok) return;\n          const blob = await res.blob();\n          const url = URL.createObjectURL(blob);\n          const a = document.createElement(\"a\");\n          a.href = url;\n          a.download = \"funding-radar-opportunities.csv\";\n          a.click();\n          URL.revokeObjectURL(url);\n        } catch {\n          /* ignore */\n        }\n      }\n\n      async function loadAlertsConfig() {\n        if (!state.key) return;\n        try {\n          const res = await fetch(\"/api/pro/alerts\", {\n            headers: { authorization: `Bearer ${state.key}` }\n          });\n          const data = await res.json();\n          if (res.ok && data.alert) {\n            $(\"#alert-discord\").value = data.alert.discordWebhookUrl || \"\";\n            $(\"#alert-tg\").value = data.alert.telegramChatId || \"\";\n            $(\"#alert-apr\").value = data.alert.minApr ?? 40;\n            $(\"#alert-oi\").value = data.alert.minOiUsd ?? 500000;\n            $(\"#alert-symbol\").value = data.alert.symbol || \"\";\n            $(\"#alert-dex\").checked = Boolean(data.alert.dexOnly);\n          }\n        } catch {\n          /* ignore */\n        }\n      }\n\n      async function saveAlerts(ev) {\n        ev.preventDefault();\n        const msg = $(\"#alert-msg\");\n        const payload = {\n          discordWebhookUrl: $(\"#alert-discord\").value.trim(),\n          telegramChatId: $(\"#alert-tg\").value.trim(),\n          minApr: Number($(\"#alert-apr\").value || 40),\n          minOiUsd: Number($(\"#alert-oi\").value || 500000),\n          symbol: $(\"#alert-symbol\").value.trim().toUpperCase(),\n          dexOnly: $(\"#alert-dex\").checked,\n          enabled: true\n        };\n        try {\n          const res = await fetch(\"/api/pro/alerts\", {\n            method: \"POST\",\n            headers: {\n              \"content-type\": \"application/json\",\n              authorization: `Bearer ${state.key}`\n            },\n            body: JSON.stringify(payload)\n          });\n          const data = await res.json();\n          showMsg(msg, data.ok ? \"Alert subscription saved (5-min cron active).\" : data.message || \"Save failed.\", Boolean(data.ok));\n        } catch (err) {\n          showMsg(msg, `Error: ${err.message}`, false);\n        }\n      }\n\n      async function sendTestAlert() {\n        const msg = $(\"#alert-msg\");\n        try {\n          const res = await fetch(\"/api/pro/alerts/test\", {\n            method: \"POST\",\n            headers: { authorization: `Bearer ${state.key}` }\n          });\n          const data = await res.json();\n          showMsg(\n            msg,\n            data.delivered ? \"Test alert delivered!\" : data.message || \"Delivery failed (check webhook/bot).\",\n            Boolean(data.delivered)\n          );\n        } catch (err) {\n          showMsg(msg, `Test failed: ${err.message}`, false);\n        }\n      }\n\n      async function deleteAlerts() {\n        const msg = $(\"#alert-msg\");\n        try {\n          const res = await fetch(\"/api/pro/alerts\", {\n            method: \"DELETE\",\n            headers: { authorization: `Bearer ${state.key}` }\n          });\n          const data = await res.json();\n          if (data.ok) {\n            $(\"#alert-discord\").value = \"\";\n            $(\"#alert-tg\").value = \"\";\n            $(\"#alert-symbol\").value = \"\";\n            showMsg(msg, \"Alert subscription deleted.\", true);\n          }\n        } catch (err) {\n          showMsg(msg, `Delete failed: ${err.message}`, false);\n        }\n      }\n\n      document.addEventListener(\"click\", (ev) => {\n        const modeBtn = ev.target.closest(\"[data-mode]\");\n        if (modeBtn) {\n          state.dexOnly = modeBtn.dataset.mode === \"dex\";\n          $$(\"[data-mode]\").forEach((b) => b.classList.toggle(\"active\", b === modeBtn));\n          load();\n          return;\n        }\n        const oiBtn = ev.target.closest(\"[data-oi]\");\n        if (oiBtn) {\n          state.minOiUsd = Number(oiBtn.dataset.oi || 0);\n          $$(\"[data-oi]\").forEach((b) => b.classList.toggle(\"active\", b === oiBtn));\n          load();\n          return;\n        }\n        const chainBtn = ev.target.closest(\"[data-chain]\");\n        if (chainBtn) {\n          setChain(chainBtn.dataset.chain);\n          return;\n        }\n        const planBtn = ev.target.closest(\"[data-plan]\");\n        if (planBtn) {\n          state.plan = planBtn.dataset.plan === \"pass7\" ? \"pass7\" : \"pro30\";\n          $$(\".modal-plan\").forEach((b) => b.classList.toggle(\"selected\", b === planBtn));\n          if (state.checkout && state.checkout.plan !== state.plan) {\n            saveCheckout(null);\n          }\n          return;\n        }\n        const actionBtn = ev.target.closest(\"[data-action]\");\n        if (actionBtn) {\n          const act = actionBtn.dataset.action;\n          if (act === \"open-pro\") openModal(actionBtn.dataset.planPick);\n          else if (act === \"close-modal\") closeModal();\n          else if (act === \"refresh\") load();\n          else if (act === \"create-checkout\") createCheckout();\n          else if (act === \"wallet-pay\") payWithWallet();\n          else if (act === \"activate\") activate();\n          else if (act === \"use-key\") useExistingKey();\n          else if (act === \"signout\") signOut();\n          else if (act === \"download-csv\") downloadCsv();\n          else if (act === \"test-alert\") sendTestAlert();\n          else if (act === \"delete-alert\") deleteAlerts();\n          else if (act === \"copy\") copyText(actionBtn.dataset.copy || \"\");\n          else if (act === \"copy-amount\") copyText(state.checkout?.exactAmountUsdc || \"\");\n          else if (act === \"copy-pay\") copyText(state.checkout?.receiver || PAY_CONFIG[state.chain].address);\n          else if (act === \"copy-key\") copyText($(\"#key-output\").textContent || \"\");\n          return;\n        }\n        const row = ev.target.closest(\"tr.row-main\");\n        if (row && row.dataset.symbol) {\n          const sym = row.dataset.symbol;\n          state.expanded = state.expanded === sym ? null : sym;\n          renderTable();\n          const opp = state.opportunities.find((x) => x.symbol === sym);\n          if (state.expanded === sym && opp && !opp.ratesByVenue) {\n            loadCoinDetail(sym);\n          }\n        }\n      });\n\n      let searchTimer;\n      $(\"#symbol-search\")?.addEventListener(\"input\", (ev) => {\n        clearTimeout(searchTimer);\n        searchTimer = setTimeout(() => {\n          state.symbol = ev.target.value || \"\";\n          load();\n        }, 280);\n      });\n      $(\"#alerts-form\")?.addEventListener(\"submit\", saveAlerts);\n      $(\"#modal\")?.addEventListener(\"click\", (ev) => {\n        if (ev.target === $(\"#modal\")) closeModal();\n      });\n      document.addEventListener(\"keydown\", (ev) => {\n        if (ev.key === \"Escape\" && !$(\"#modal\").hidden) closeModal();\n      });\n      document.addEventListener(\"visibilitychange\", () => {\n        if (document.visibilityState === \"visible\") load();\n      });\n\n      syncProUi();\n      applyIdeCheckoutHandoff();\n      load();\n      if (state.key) loadAlertsConfig();\n      state.timer = setInterval(() => {\n        if (document.visibilityState === \"visible\") load();\n      }, 30000);\n    })();\n  </script>\n</body>\n</html>\n";
 
 export async function fetch(request, env = {}, ctx = {}) {
   const url = new URL(request.url);
@@ -2711,7 +3917,10 @@ export async function fetch(request, env = {}, ctx = {}) {
           proOpportunities: "/api/pro/opportunities",
           proAlerts: "/api/pro/alerts",
           proAlertsTest: "POST /api/pro/alerts/test",
+          checkout: "POST /api/checkout",
           activate: "POST /api/activate",
+          x402Discovery: "/.well-known/x402",
+          x402Funding: "GET /api/x402/funding",
           mcp: "POST /mcp",
           openapi: "/openapi.json",
           llms: "/llms.txt",
@@ -2735,7 +3944,7 @@ export async function fetch(request, env = {}, ctx = {}) {
           defaultIntervalHours: v.defaultIntervalHours,
           takerFeeBps: v.takerFeeBps
         })),
-        signingSecret: Boolean(env.SIGNING_SECRET),
+        signingSecret: Boolean(getCheckoutSecret(env)),
         replayProtection: kvBound,
         alerts: {
           enabled: true,
@@ -2783,6 +3992,13 @@ export async function fetch(request, env = {}, ctx = {}) {
       return handleTestProAlerts(request, env);
     }
 
+    if (path === "/api/checkout") {
+      if (request.method !== "POST") {
+        return errorResponse(405, "method_not_allowed", "Use POST to create a checkout intent.");
+      }
+      return handleCheckout(request, env);
+    }
+
     if (path === "/api/activate") {
       if (request.method !== "POST") {
         return errorResponse(405, "method_not_allowed", "Use POST to activate a pass.");
@@ -2790,7 +4006,24 @@ export async function fetch(request, env = {}, ctx = {}) {
       return handleActivate(request, env);
     }
 
+    if (path === "/.well-known/x402") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET for x402 discovery.");
+      }
+      return await handleX402Discovery(request, env);
+    }
+
+    if (path === "/api/x402/funding") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET or HEAD for the x402 funding feed.");
+      }
+      return await handleX402Funding(request, env);
+    }
+
     if (path === "/mcp") {
+      if (request.method === "DELETE") {
+        return new Response(null, { status: 204, headers: CORS });
+      }
       if (request.method !== "POST") {
         return errorResponse(405, "method_not_allowed", "Use POST for MCP JSON-RPC.");
       }
@@ -2801,10 +4034,60 @@ export async function fetch(request, env = {}, ctx = {}) {
       return jsonResponse(OPENAPI, 200, { "cache-control": "public, max-age=300" });
     }
     if (path === "/llms.txt") {
-      return textResponse(LLMS_TXT, "text/plain");
+      return textResponse(
+        LLMS_TXT +
+        "\n## Agent Discovery\n- Official MCP Registry: org.dpdns.monis/funding-radar\n- npm stdio bridge: npx -y moni-funding-radar-mcp\n- A2A 0.3.0 Agent Card: https://funding.monis.dpdns.org/.well-known/agent-card.json\n- Execution Rail (0.25% swap/bridge): https://route.monis.dpdns.org/mcp\n",
+        "text/plain"
+      );
     }
     if (path === "/robots.txt") {
       return textResponse(ROBOTS_TXT, "text/plain");
+    }
+    if (path === "/.well-known/security.txt" || path === "/security.txt") {
+      return textResponse(
+        "Contact: https://github.com/adityawirawan002/funding-radar/security\nPreferred-Languages: en\nCanonical: https://funding.monis.dpdns.org/.well-known/security.txt\nPolicy: https://funding.monis.dpdns.org/llms.txt\nExpires: 2027-12-31T23:59:59Z\n",
+        "text/plain"
+      );
+    }
+    if (path === "/.well-known/mcp.json") {
+      return jsonResponse({
+        name: "org.dpdns.monis/funding-radar",
+        title: "FundingRadar Cross-Exchange Perp Funding MCP",
+        transport: "streamable-http",
+        protocolVersion: "2025-03-26",
+        endpoint: "https://funding.monis.dpdns.org/mcp",
+        auth: "none",
+        registry: "https://registry.modelcontextprotocol.io/v0.1/servers/org.dpdns.monis%2Ffunding-radar/versions/latest",
+        glama: "https://glama.ai/mcp/connectors/io.github.adityawirawan002/funding-radar",
+        executionRail: "https://route.monis.dpdns.org"
+      }, 200, { "cache-control": "public, max-age=300" });
+    }
+    if (path === "/.well-known/402index-verify.txt") {
+      return new Response("d7ea99a18390aebd858e2234b5f5da2fdcb205ba65c64bef087020afcf42255b", {
+        status: 200,
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=300", "access-control-allow-origin": "*" }
+      });
+    }
+    if (path === "/.well-known/glama.json") {
+      return jsonResponse({ $schema: "https://glama.ai/mcp/schemas/connector.json", maintainers: ["adityawirawan002"] }, 200, { "cache-control": "public, max-age=3600" });
+    }
+    if (path === "/.well-known/agent-card.json" || path === "/.well-known/agent.json") {
+      return jsonResponse({
+        protocolVersion: "0.3.0",
+        name: "FundingRadar",
+        description: "7-venue cross-exchange perpetual funding-rate arbitrage and delta-neutral carry scanner with keyless Streamable HTTP MCP and x402 USDC access.",
+        url: "https://funding.monis.dpdns.org",
+        version: "1.0.1",
+        provider: { organization: "Moni", url: "https://monis.dpdns.org" },
+        documentationUrl: "https://funding.monis.dpdns.org/llms.txt",
+        capabilities: { streaming: false, pushNotifications: false, x402: true, mcp: true },
+        defaultInputModes: ["application/json", "text/plain"],
+        defaultOutputModes: ["application/json"],
+        endpoints: { mcp: "https://funding.monis.dpdns.org/mcp", x402: "https://funding.monis.dpdns.org/.well-known/x402" },
+        skills: [
+          { id: "funding-carry", name: "Perp Funding Arbitrage Scanner", description: "Compare annualized funding rates across Hyperliquid, Binance, Bybit, OKX, dYdX, Bitget, and Gate." }
+        ]
+      }, 200, { "cache-control": "public, max-age=300" });
     }
     if (path === "/e4c9a17b3f5248d0a6e18c4b9d20f73a.txt") {
       return textResponse("e4c9a17b3f5248d0a6e18c4b9d20f73a", "text/plain");

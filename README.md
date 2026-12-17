@@ -7,8 +7,10 @@
 > **1-Click Execution:** Need to bridge USDC to Arbitrum or buy spot ETH/SOL hedges? Route non-custodially via [AgentRoute](https://route.monis.dpdns.org/?mode=bridge&fromChain=base&toChain=arbitrum&tokenIn=USDC&amount=500&src=funding-gh) (`org.dpdns.monis/agentroute`).
 
 [![funding-radar MCP server](https://glama.ai/mcp/servers/adityawirawan002/funding-radar/badges/score.svg)](https://glama.ai/mcp/servers/adityawirawan002/funding-radar)
+[![M8ven Trust](https://m8ven.ai/badge/mcp/adityawirawan002/funding-radar)](https://m8ven.ai/mcp/adityawirawan002/funding-radar?s=readme)
 
 **Cross-venue perpetual futures funding rate & basis arbitrage radar, real-time Discord/Telegram push alerts, and free MCP server (v1.0.0).**
+
 
 Live target: **https://funding.monis.dpdns.org**
 
