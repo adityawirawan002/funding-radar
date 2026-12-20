@@ -8,6 +8,7 @@
 
 [![funding-radar MCP server](https://glama.ai/mcp/servers/adityawirawan002/funding-radar/badges/score.svg)](https://glama.ai/mcp/servers/adityawirawan002/funding-radar)
 [![M8ven Trust](https://m8ven.ai/badge/mcp/adityawirawan002/funding-radar)](https://m8ven.ai/mcp/adityawirawan002/funding-radar?s=readme)
+[![M8ven Score](https://m8ven.ai/badge/mcp/adityawirawan002-funding-radar-ae64p8?v=5a05fb1a619703c287f6cd15e02fe906)](https://m8ven.ai/mcp/adityawirawan002-funding-radar-ae64p8?s=readme)
 
 **Cross-venue perpetual futures funding rate & basis arbitrage radar, real-time Discord/Telegram push alerts, and free MCP server (v1.0.0).**
 
