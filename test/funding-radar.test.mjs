@@ -1024,6 +1024,9 @@ describe("FundingRadar — Alerts, SSRF Blocking, Scheduled Dedup & MCP", () => 
     assert.ok(html.includes('href="https://glama.ai/mcp/connectors/io.github.adityawirawan002/funding-radar"'));
     assert.ok(html.includes("https://sharp.monis.dpdns.org"));
     assert.ok(html.includes("https://route.monis.dpdns.org"));
+    assert.ok(html.includes("https://swap.monis.dpdns.org"));
+    assert.ok(html.includes("npx @moni73/swap-widget"));
+    assert.ok(html.includes("npx @moni73/sharp-poly-cli"));
     assert.ok(html.includes("https://tools.monis.dpdns.org"));
 
     // server.json check (<= 100 chars description)

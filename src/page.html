@@ -284,6 +284,35 @@
     .v-card-top{display:flex;justify-content:space-between;align-items:center;font-size:10px;color:var(--muted)}
     .v-card-apr{font-size:13px;font-weight:700;margin-top:4px}
     .v-card-raw{font-size:9.5px;color:var(--muted-2);margin-top:2px}
+    .exec-strip{
+      display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;
+      padding:12px 14px;margin:0 0 18px;border-radius:12px;
+      border:1px solid var(--line);background:rgba(22,28,36,.78);
+    }
+    .exec-strip-label{
+      font-family:var(--mono);font-size:10px;letter-spacing:.14em;text-transform:uppercase;
+      color:var(--emerald);display:flex;align-items:center;gap:8px;
+    }
+    .exec-strip-links{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+    .exec-cli{
+      font-family:var(--mono);font-size:11px;color:var(--muted);
+      background:var(--bg);border:1px solid var(--line);border-radius:7px;
+      padding:5px 8px;cursor:pointer;
+    }
+    .exec-cli:hover{border-color:var(--emerald);color:var(--text)}
+    .row-exec-link{
+      display:inline-block;margin-top:4px;font-family:var(--mono);font-size:10px;
+      color:var(--emerald);text-decoration:none;border-bottom:1px dotted rgba(52,211,153,.45);
+    }
+    .row-exec-link:hover{color:var(--text);border-bottom-color:var(--emerald)}
+    .detail-exec{
+      display:flex;flex-wrap:wrap;align-items:center;gap:8px;
+      margin-top:12px;padding-top:10px;border-top:1px solid var(--line-soft);
+    }
+    .detail-exec-k{
+      font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;
+      color:var(--muted);margin-right:4px;
+    }
 
     /* Empty / Error State */
     .state-box{
@@ -443,6 +472,17 @@
       </div>
     </section>
 
+    <section class="exec-strip" aria-label="Non-custodial execution rails">
+      <div class="exec-strip-label">Non-Custodial Execution Rails · Zero KYC</div>
+      <div class="exec-strip-links">
+        <a class="btn ghost sm" href="https://route.monis.dpdns.org/?mode=bridge&amp;fromChain=base&amp;toChain=arbitrum&amp;tokenIn=USDC&amp;amount=500&amp;src=funding_top" target="_blank" rel="noopener">Bridge / Rebalance (59 Chains · 20–40 bps) &rarr;</a>
+        <a class="btn ghost sm" href="https://swap.monis.dpdns.org/?src=funding_top" target="_blank" rel="noopener">Solana Rug-Shield Swap (40 bps) &rarr;</a>
+        <a class="btn ghost sm" href="https://sharp.monis.dpdns.org/?src=funding_top" target="_blank" rel="noopener">Polymarket CLOB V2 Radar &rarr;</a>
+        <button class="exec-cli" type="button" data-action="copy" data-copy="npx @moni73/swap-widget" title="Copy AgentRoute Swap Widget CLI">npx @moni73/swap-widget</button>
+        <button class="exec-cli" type="button" data-action="copy" data-copy="npx @moni73/sharp-poly-cli" title="Copy Sharp Polymarket CLI">npx @moni73/sharp-poly-cli</button>
+      </div>
+    </section>
+
     <section class="ticker" aria-label="Live metrics">
       <div class="ticker-inner">
         <div class="tick">
@@ -599,12 +639,17 @@
 
         <div class="card" id="agentroute-exec">
           <div class="card-kicker">1-Click Collateral Routing</div>
-          <h3>Execute Carry Hedge via AgentRoute</h3>
-          <p>Bridge USDC to Arbitrum (Hyperliquid/dYdX) or buy spot ETH/SOL hedges directly via non-custodial AgentRoute (0.25% route fee, zero signup).</p>
+          <h3>Execute Carry &amp; Cross-Market Rails</h3>
+          <p>Rebalance collateral across 59 chains (20–40 bps), run rug-shielded Solana spot hedges (40 bps), or route to Polymarket CLOB V2 — zero KYC, unsigned wallet tx.</p>
           <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px">
             <a class="btn ghost sm" href="https://route.monis.dpdns.org/?mode=bridge&amp;fromChain=base&amp;toChain=arbitrum&amp;tokenIn=USDC&amp;amount=500&amp;src=funding" target="_blank" rel="noopener">Bridge Base &rarr; Arb USDC &rarr;</a>
             <a class="btn ghost sm" href="https://route.monis.dpdns.org/?chain=arbitrum&amp;tokenIn=USDC&amp;tokenOut=WETH&amp;amount=500&amp;src=funding" target="_blank" rel="noopener">Swap Arb USDC &rarr; WETH &rarr;</a>
-            <a class="btn ghost sm" href="https://route.monis.dpdns.org/?chain=solana&amp;tokenIn=USDC&amp;tokenOut=SOL&amp;amount=500&amp;src=funding" target="_blank" rel="noopener">Swap USDC &rarr; SOL &rarr;</a>
+            <a class="btn ghost sm" href="https://swap.monis.dpdns.org/?src=funding" target="_blank" rel="noopener">Solana Rug-Shield Swap &rarr;</a>
+            <a class="btn ghost sm" href="https://sharp.monis.dpdns.org/?src=funding" target="_blank" rel="noopener">Polymarket CLOB V2 Radar &rarr;</a>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px">
+            <button class="exec-cli" type="button" data-action="copy" data-copy="npx @moni73/swap-widget">npx @moni73/swap-widget</button>
+            <button class="exec-cli" type="button" data-action="copy" data-copy="npx @moni73/sharp-poly-cli">npx @moni73/sharp-poly-cli</button>
           </div>
         </div>
       </aside>
@@ -616,8 +661,10 @@
       <div class="foot-inner">
         <div class="foot-links">
           <a href="https://glama.ai/mcp/connectors/io.github.adityawirawan002/funding-radar" rel="noopener">Glama MCP</a>
-          <a href="https://sharp.monis.dpdns.org" rel="noopener">Sharp</a>
-          <a href="https://route.monis.dpdns.org" rel="noopener">AgentRoute</a>
+          <a href="https://route.monis.dpdns.org" target="_blank" rel="noopener">AgentRoute (59 Chains)</a>
+          <a href="https://swap.monis.dpdns.org" target="_blank" rel="noopener">Solana Rug-Shield Swap</a>
+          <a href="https://sharp.monis.dpdns.org" target="_blank" rel="noopener">Sharp Polymarket CLOB V2</a>
+          <a href="https://yield.monis.dpdns.org" target="_blank" rel="noopener">LoopGuard</a>
           <a href="https://tools.monis.dpdns.org" rel="noopener">MoniTools</a>
         </div>
         <div class="foot-links">
@@ -837,6 +884,7 @@
           })
           .join("");
         const be = opp.breakevenDays != null ? `${opp.breakevenDays}d fee breakeven` : "n/a";
+        const symQ = encodeURIComponent(String(opp.symbol || "USDC"));
         return (
           `<div class="detail-box">` +
           `<div class="detail-head">` +
@@ -844,6 +892,12 @@
           `<span>${esc(be)} · HL OI ${fmtUsd(opp.hlOpenInterestUsd)}</span>` +
           `</div>` +
           `<div class="venue-grid">${cards}</div>` +
+          `<div class="detail-exec">` +
+          `<span class="detail-exec-k">Non-Custodial Execution:</span>` +
+          `<a class="btn ghost sm" href="https://route.monis.dpdns.org/?mode=bridge&amp;fromChain=base&amp;toChain=arbitrum&amp;tokenIn=USDC&amp;amount=500&amp;asset=${symQ}&amp;src=funding_detail" target="_blank" rel="noopener">Rebalance / Bridge Collateral (59 Chains) &rarr;</a>` +
+          `<a class="btn ghost sm" href="https://swap.monis.dpdns.org/?src=funding_detail" target="_blank" rel="noopener">Solana Rug-Shield Swap &rarr;</a>` +
+          `<a class="btn ghost sm" href="https://sharp.monis.dpdns.org/?src=funding_detail" target="_blank" rel="noopener">Polymarket CLOB V2 Radar &rarr;</a>` +
+          `</div>` +
           `</div>`
         );
       }
@@ -875,7 +929,8 @@
               `<td class="num"><span class="spread-net ${netCls}">${o.netSpreadApr.toFixed(1)}%</span>` +
               `<span class="sub-metric">${o.breakevenDays != null ? o.breakevenDays + "d b/e" : "7d net"}</span></td>` +
               `<td class="num"><span class="score-pill ${scoreCls}">${o.arbScore}</span>` +
-              `<span class="sub-metric">${o.venuesCount} venues</span></td>` +
+              `<span class="sub-metric">${o.venuesCount} venues</span>` +
+              `<a class="row-exec-link" href="https://route.monis.dpdns.org/?mode=bridge&amp;fromChain=base&amp;toChain=arbitrum&amp;tokenIn=USDC&amp;amount=500&amp;asset=${encodeURIComponent(o.symbol)}&amp;src=funding_row" target="_blank" rel="noopener">Rebalance &nearr;</a></td>` +
             `</tr>`
           );
           if (state.expanded === o.symbol) {
@@ -1602,6 +1657,7 @@
           else if (act === "copy-key") copyText($("#key-output").textContent || "");
           return;
         }
+        if (ev.target.closest("a[href]")) return;
         const row = ev.target.closest("tr.row-main");
         if (row && row.dataset.symbol) {
           const sym = row.dataset.symbol;
