@@ -2293,12 +2293,34 @@ const PUBLIC_CHANNEL_MIN_APR = 50;
 const PUBLIC_CHANNEL_MIN_OI = 1_000_000;
 const MAX_ALERTS_PER_SUB_PER_TICK = 5;
 
-function escapeHtml(value) {
+export function escHtml(value) {
   return String(value ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function escapeHtml(value) {
+  return escHtml(value);
+}
+
+function safeJsonLd(obj) {
+  return JSON.stringify(obj)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
+function formatRatePct(rate) {
+  const n = Number(rate);
+  if (!Number.isFinite(n)) return "—";
+  const pct = n * 100;
+  const sign = pct > 0 ? "+" : "";
+  return `${sign}${pct.toFixed(4)}%`;
 }
 
 async function deriveSubId(apiKey) {
@@ -3035,6 +3057,24 @@ function formatCategoryBadge(cat) {
   return { label: c.toUpperCase(), cls: "cat-other" };
 }
 
+export const CURATED_FUNDING_SYMBOLS = Object.freeze([
+  "BTC", "ETH", "SOL", "AAVE", "HYPE",
+  "XRP", "DOGE", "SUI", "LINK", "AVAX",
+  "ARB", "OP", "WIF", "BONK", "JUP",
+  "PEPE", "ENA", "PENDLE", "UNI", "NEAR",
+  "APT", "TIA", "INJ", "SEI", "TAO",
+  "RENDER", "OPENAI", "DEEPSEEK", "H100", "NVDA"
+]);
+
+export const RELATED_FUNDING_SYMBOLS = Object.freeze([
+  "BTC", "ETH", "SOL", "AAVE", "HYPE",
+  "DOGE", "SUI", "OPENAI", "H100", "NVDA"
+]);
+
+const FUNDING_SYMBOL_RE = /^[A-Za-z0-9._-]{1,24}$/;
+const FAVICON_SVG_SOURCE = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#07090b"/><rect x="4" y="4" width="56" height="56" rx="11" fill="none" stroke="#34d399" stroke-width="2.5"/><path d="M18 44V20h26v6H25v5h15v6H25v7z" fill="#34d399"/><circle cx="46" cy="42" r="5" fill="#f59e0b"/></svg>`;
+const FAVICON_DATA_URI = `data:image/svg+xml,${encodeURIComponent(FAVICON_SVG_SOURCE)}`;
+
 export function renderPolymarketPerpsSeoHtml(pmData) {
   const markets = Array.isArray(pmData?.markets) ? pmData.markets : [];
   const stats = pmData?.stats || {};
@@ -3051,9 +3091,13 @@ export function renderPolymarketPerpsSeoHtml(pmData) {
         const badge = formatCategoryBadge(m.category);
         const aprCls = m.fundingAprPct > 0 ? "pos" : m.fundingAprPct < 0 ? "neg" : "flat";
         const rate1hPct = (Number(m.fundingRate1h || 0) * 100).toFixed(4);
+        const linkSym = String(m.normalizedSymbol || m.baseAsset || "").toUpperCase();
+        const symCell = FUNDING_SYMBOL_RE.test(linkSym)
+          ? `<a href="/funding/${encodeURIComponent(linkSym)}" style="text-decoration:none;border-bottom:1px dotted rgba(52,211,153,.45)"><strong>${escHtml(m.symbol)}</strong></a>`
+          : `<strong>${escHtml(m.symbol)}</strong>`;
         return (
           `<tr>` +
-          `<td><strong>${escapeHtml(m.symbol)}</strong>${m.maxLeverage ? ` <span class="lev">${escapeHtml(m.maxLeverage)}x</span>` : ""}</td>` +
+          `<td>${symCell}${m.maxLeverage ? ` <span class="lev">${escHtml(m.maxLeverage)}x</span>` : ""}</td>` +
           `<td><span class="cat ${badge.cls}">${escapeHtml(badge.label)}</span></td>` +
           `<td class="num">${escapeHtml(formatSeoPrice(m.markPrice))}</td>` +
           `<td class="num">${escapeHtml(formatUsd(m.oiUsd))}</td>` +
@@ -3256,6 +3300,18 @@ export function renderPolymarketPerpsSeoHtml(pmData) {
       </div>
     </section>
 
+    <section class="panel" style="margin-top:20px;padding:16px 18px" aria-label="Cross-Venue Funding Pages">
+      <div style="font-family:var(--mono);font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin-bottom:10px">Cross-Venue Funding Rate Pages (8 Venues)</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        ${["BTC", "ETH", "SOL", "AAVE", "HYPE", "DOGE", "SUI", "OPENAI", "DEEPSEEK", "H100", "NVDA", "XRP", "LINK", "AVAX", "ARB", "PEPE", "UNI", "NEAR"]
+          .map(
+            (s) =>
+              `<a class="btn" style="padding:6px 11px;font-family:var(--mono);font-size:12px" href="/funding/${encodeURIComponent(s)}">${escHtml(s)} Funding &rarr;</a>`
+          )
+          .join("")}
+      </div>
+    </section>
+
     <footer>
       <span>Public read-only Polymarket Perps funding analytics via FundingRadar. Non-custodial, zero KYC, not financial advice.</span>
       <span><a href="/">Dashboard</a> · <a href="/api/polymarket-perps">/api/polymarket-perps</a> · <a href="/sitemap.xml">Sitemap</a></span>
@@ -3275,6 +3331,565 @@ async function handlePolymarketPerpsSeo(request, env) {
   return new Response(renderPolymarketPerpsSeoHtml(pm), {
     status: 200,
     headers: HTML_HEADERS
+  });
+}
+
+function normalizeFundingRouteSymbol(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!FUNDING_SYMBOL_RE.test(trimmed)) return null;
+  const upper = trimmed.toUpperCase();
+  let base = upper
+    .replace(/-USD-PERP$/, "")
+    .replace(/-PERP$/, "")
+    .replace(/-USD$/, "")
+    .replace(/_USDT$/, "");
+  if (base.length > 4 && base.endsWith("USDT")) {
+    base = base.slice(0, -4);
+  }
+  if (/^K(PEPE|BONK|SHIB|FLOKI|LUNC|NEIRO)$/.test(base)) {
+    base = base.slice(1);
+  }
+  const mult = base.match(/^(?:1000000|10000|1000)([A-Z]{2,}[A-Z0-9]*)$/);
+  if (mult) {
+    base = mult[1];
+  }
+  return base || upper;
+}
+
+function findPolymarketPerpForSymbol(markets, sym) {
+  const list = Array.isArray(markets) ? markets : [];
+  const target = String(sym || "").toUpperCase();
+  if (!target) return null;
+  return (
+    list.find((m) => String(m.symbol || "").toUpperCase() === `${target}-USD`) ||
+    list.find((m) => String(m.baseAsset || "").toUpperCase() === target) ||
+    list.find((m) => String(m.normalizedSymbol || "").toUpperCase() === target) ||
+    list.find((m) => String(m.symbol || "").toUpperCase() === target) ||
+    null
+  );
+}
+
+function buildSymbolVenueRows(coin, polyMarket) {
+  const rows = [];
+  const seen = new Set();
+
+  if (coin && coin.ratesByVenue && typeof coin.ratesByVenue === "object") {
+    for (const r of Object.values(coin.ratesByVenue)) {
+      const venueId = String(r.venue || "");
+      if (!venueId) continue;
+      seen.add(venueId);
+      const intervalHours = Math.max(1, Number(r.intervalHours || VENUES[venueId]?.defaultIntervalHours || 8));
+      const rawRate = Number(r.rate);
+      const rate1h = Number.isFinite(rawRate) ? rawRate / intervalHours : 0;
+      const rate8h = rate1h * 8;
+      const isPm = venueId === "polymarket_perps";
+      const oiUsd =
+        (isPm && polyMarket?.oiUsd ? Number(polyMarket.oiUsd) : 0) ||
+        Number(coin.oiByVenue?.[venueId] || 0) ||
+        (venueId === "hyperliquid" ? Number(coin.hlOpenInterestUsd || 0) : 0) ||
+        0;
+      const markPrice =
+        (isPm && polyMarket?.markPrice ? Number(polyMarket.markPrice) : 0) ||
+        Number(coin.markPrice || 0) ||
+        0;
+      rows.push({
+        venueId,
+        label: r.label || VENUES[venueId]?.label || venueId,
+        type: r.type || VENUES[venueId]?.type || "cex",
+        intervalHours,
+        rate: rawRate,
+        rate1h,
+        rate8h,
+        apr: Number(r.apr || 0),
+        markPrice,
+        oiUsd,
+        takerFeeBps: Number(r.takerFeeBps ?? VENUES[venueId]?.takerFeeBps ?? 5.0),
+        longCount: isPm && polyMarket ? Number(polyMarket.longCount || 0) : null,
+        shortCount: isPm && polyMarket ? Number(polyMarket.shortCount || 0) : null
+      });
+    }
+  }
+
+  if (polyMarket && !seen.has("polymarket_perps")) {
+    const intervalHours = Math.max(1, Number(polyMarket.intervalHours || 1));
+    const rate1h = Number(polyMarket.fundingRate1h || 0);
+    rows.push({
+      venueId: "polymarket_perps",
+      label: VENUES.polymarket_perps.label,
+      type: "dex",
+      intervalHours,
+      rate: rate1h,
+      rate1h,
+      rate8h: rate1h * 8,
+      apr: Number(polyMarket.fundingAprPct || 0),
+      markPrice: Number(polyMarket.markPrice || 0),
+      oiUsd: Number(polyMarket.oiUsd || 0),
+      takerFeeBps: VENUES.polymarket_perps.takerFeeBps,
+      longCount: Number(polyMarket.longCount || 0),
+      shortCount: Number(polyMarket.shortCount || 0)
+    });
+  }
+
+  rows.sort((a, b) => b.apr - a.apr || b.oiUsd - a.oiUsd || a.label.localeCompare(b.label));
+  return rows;
+}
+
+export function renderSymbolFundingNotFoundHtml(rawSymbol = "") {
+  const safeSym = escHtml(String(rawSymbol || "").slice(0, 48));
+  const chips = RELATED_FUNDING_SYMBOLS.map(
+    (s) => `<a class="chip" href="/funding/${encodeURIComponent(s)}">${escHtml(s)}</a>`
+  ).join("");
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${safeSym ? `${safeSym} — ` : ""}Funding Market Not Found | Moni Funding Radar</title>
+  <meta name="robots" content="noindex, follow">
+  <meta name="theme-color" content="#07090b">
+  <link rel="icon" type="image/svg+xml" href="${FAVICON_DATA_URI}">
+  <style>
+    :root{--bg:#07090b;--panel:#0d1014;--panel2:#12171e;--line:#1f2732;--text:#edeae0;--muted:#8d97a6;--emerald:#34d399;--rose:#fb7185;--mono:"SFMono-Regular",ui-monospace,Menlo,Consolas,monospace;--sans:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif}
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100vh;background:var(--bg);color:var(--text);font-family:var(--sans);display:grid;place-items:center;padding:24px}
+    .card{max-width:680px;width:100%;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:28px}
+    .tag{display:inline-block;padding:4px 10px;border-radius:999px;border:1px solid rgba(251,113,133,.35);background:rgba(251,113,133,.1);color:var(--rose);font-family:var(--mono);font-size:11px;letter-spacing:.1em;text-transform:uppercase}
+    h1{margin:14px 0 8px;font-size:26px;line-height:1.2}
+    p{color:var(--muted);margin:0 0 18px;font-size:14px;line-height:1.55}
+    .actions{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:20px}
+    .btn{display:inline-flex;align-items:center;gap:8px;padding:10px 15px;border-radius:9px;border:1px solid var(--line);background:var(--panel2);color:var(--text);text-decoration:none;font-size:13px;font-weight:600}
+    .btn:hover{border-color:var(--emerald);color:var(--emerald)}
+    .btn.primary{background:var(--emerald);border-color:var(--emerald);color:#06120e}
+    .chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+    .chip{padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);color:var(--text);text-decoration:none;font-family:var(--mono);font-size:12px}
+    .chip:hover{border-color:var(--emerald);color:var(--emerald)}
+    .sub{font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted)}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span class="tag">404 · Market Not Found</span>
+    <h1>No live funding feed found${safeSym ? ` for ${safeSym}` : ""}</h1>
+    <p>We checked all 8 live perpetual venues (Hyperliquid, Polymarket Perps, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io) and found no active funding contract matching this symbol.</p>
+    <div class="actions">
+      <a class="btn primary" href="/">← Back to 8-Venue Funding Dashboard</a>
+      <a class="btn" href="/polymarket-perps-funding">Explore Polymarket Perps (89 Markets)</a>
+    </div>
+    <div class="sub">Popular Live Funding Pages</div>
+    <div class="chips">${chips}</div>
+  </main>
+</body>
+</html>`;
+}
+
+export function renderSymbolFundingSeoHtml(
+  symbol,
+  { coin = null, polyMarket = null, fetchedAt = new Date().toISOString(), activeVenuesCount = 8 } = {}
+) {
+  const sym = String(symbol || "").toUpperCase();
+  const venueRows = buildSymbolVenueRows(coin, polyMarket);
+  const canonical = `${BASE_URL}/funding/${encodeURIComponent(sym)}`;
+  const highest = venueRows[0] || null;
+  const lowest = venueRows.length > 1 ? venueRows[venueRows.length - 1] : highest;
+  const spread =
+    venueRows.length >= 2
+      ? computeNetSpread(highest.apr, lowest.apr, highest.venueId, lowest.venueId)
+      : null;
+
+  const totalOiUsd =
+    Number(coin?.totalOpenInterestUsd || 0) ||
+    venueRows.reduce((sum, r) => sum + Number(r.oiUsd || 0), 0);
+  const markPrice =
+    Number(coin?.markPrice || 0) ||
+    Number(polyMarket?.markPrice || 0) ||
+    Number(venueRows.find((r) => r.markPrice > 0)?.markPrice || 0);
+
+  const polySym = polyMarket?.symbol ? String(polyMarket.symbol) : null;
+  const pageTitle = `${sym} Live Perpetual Funding Rate & Carry Arbitrage Across 8 Venues | Moni Funding Radar`;
+  const metaDesc = spread
+    ? `Live ${sym} perpetual funding rates across ${venueRows.length} venues: highest ${highest.label} (${formatApr(highest.apr)}) vs lowest ${lowest.label} (${formatApr(lowest.apr)}) for a ${formatApr(spread.grossSpreadApr)} gross / ${formatApr(spread.netSpreadApr)} 7d net carry arbitrage spread.`
+    : `Live ${sym} perpetual funding rate on ${highest?.label || "Polymarket Perps"}: ${formatApr(highest?.apr || 0)} annualized APR (${formatRatePct(highest?.rate1h || 0)} / 1h), mark ${formatSeoPrice(markPrice)}, and ${formatUsd(totalOiUsd)} open interest.`;
+
+  const faq1Answer = spread
+    ? `Right now, ${highest.label} has the highest ${sym} perpetual funding rate at ${formatApr(highest.apr)} APR (best short leg where shorts earn funding), while ${lowest.label} has the lowest at ${formatApr(lowest.apr)} APR (best long leg), creating a ${formatApr(spread.grossSpreadApr)} gross annualized carry spread (${formatApr(spread.netSpreadApr)} estimated 7-day net APR after round-trip taker fees).`
+    : `Right now, ${sym} trades on ${highest?.label || "Polymarket Perps"} at ${formatApr(highest?.apr || 0)} annualized funding APR (${formatRatePct(highest?.rate1h || 0)} per 1h).`;
+
+  const faq2Answer = polyMarket
+    ? `Yes. Polymarket Perps lists ${polySym} (${formatCategoryBadge(polyMarket.category).label}) at ${formatApr(polyMarket.fundingAprPct)} annualized APR (${formatRatePct(polyMarket.fundingRate1h)} / 1h) with ${formatUsd(polyMarket.oiUsd)} open interest and ${polyMarket.longCount} long vs ${polyMarket.shortCount} short traders — compared directly alongside Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io.`
+    : `FundingRadar compares ${sym} live across ${venueRows.length} active perpetual venues (including Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io) and tracks 89 Polymarket Perps contracts at /polymarket-perps-funding.`;
+
+  const faq3Answer = `Send a keyless JSON-RPC POST request to https://funding.monis.dpdns.org/mcp calling get_symbol_funding_rates (alias: funding_get_rates) with {"symbol":"${sym}"} for cross-venue rates, or get_polymarket_perps_funding (alias: funding_polymarket_perps) with {"symbol":"${sym}"} for Polymarket Perps 1h funding and trader positioning.`;
+
+  const jsonLd = safeJsonLd({
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebPage",
+        name: pageTitle,
+        url: canonical,
+        description: metaDesc,
+        dateModified: fetchedAt,
+        isPartOf: {
+          "@type": "WebSite",
+          name: "Moni Funding Radar",
+          url: BASE_URL
+        }
+      },
+      {
+        "@type": "FAQPage",
+        mainEntity: [
+          {
+            "@type": "Question",
+            name: `Which exchange has the highest or lowest ${sym} funding rate right now?`,
+            acceptedAnswer: { "@type": "Answer", text: faq1Answer }
+          },
+          {
+            "@type": "Question",
+            name: `Can I compare ${sym} on Polymarket Perps vs Hyperliquid/Binance/Bybit?`,
+            acceptedAnswer: { "@type": "Answer", text: faq2Answer }
+          },
+          {
+            "@type": "Question",
+            name: `How do I fetch live ${sym} funding via MCP?`,
+            acceptedAnswer: { "@type": "Answer", text: faq3Answer }
+          }
+        ]
+      }
+    ]
+  });
+
+  const mcpToolName = polyMarket && !coin ? "get_polymarket_perps_funding" : "get_symbol_funding_rates";
+  const mcpAliasName = polyMarket && !coin ? "funding_polymarket_perps" : "funding_get_rates";
+  const mcpCurlSnippet = `curl -sS -X POST https://funding.monis.dpdns.org/mcp \\\n  -H "content-type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"${mcpToolName}","arguments":{"symbol":"${sym}"}}}'`;
+  const mcpPmCurlSnippet = `curl -sS -X POST https://funding.monis.dpdns.org/mcp \\\n  -H "content-type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_polymarket_perps_funding","arguments":{"symbol":"${sym}","limit":10}}}'`;
+
+  const tableRowsHtml = venueRows
+    .map((r, idx) => {
+      const aprCls = r.apr > 0 ? "pos" : r.apr < 0 ? "neg" : "flat";
+      const isBestShort = venueRows.length >= 2 && idx === 0;
+      const isBestLong = venueRows.length >= 2 && idx === venueRows.length - 1;
+      const legBadge = isBestShort
+        ? ` <span class="leg leg-short">SHORT LEG</span>`
+        : isBestLong
+          ? ` <span class="leg leg-long">LONG LEG</span>`
+          : "";
+      const typeBadge =
+        r.type === "dex"
+          ? `<span class="vtype vtype-dex">DEX</span>`
+          : `<span class="vtype vtype-cex">CEX</span>`;
+      const oiText = r.oiUsd > 0 ? formatUsd(r.oiUsd) : "—";
+      const priceText = r.markPrice > 0 ? formatSeoPrice(r.markPrice) : "—";
+      return (
+        `<tr>` +
+        `<td><strong>${escHtml(r.label)}</strong> ${typeBadge}${legBadge}</td>` +
+        `<td class="num ${aprCls}">${escHtml(formatRatePct(r.rate1h))}</td>` +
+        `<td class="num ${aprCls}">${escHtml(formatRatePct(r.rate8h))} <span class="intv">${escHtml(r.intervalHours)}h</span></td>` +
+        `<td class="num ${aprCls}"><strong>${escHtml(formatApr(r.apr))}</strong></td>` +
+        `<td class="num">${escHtml(priceText)}</td>` +
+        `<td class="num">${escHtml(oiText)}</td>` +
+        `</tr>`
+      );
+    })
+    .join("");
+
+  const relatedChipsHtml = RELATED_FUNDING_SYMBOLS.map((s) => {
+    const activeCls = s === sym ? " chip-active" : "";
+    return `<a class="chip${activeCls}" href="/funding/${encodeURIComponent(s)}">${escHtml(s)} Funding</a>`;
+  }).join("");
+
+  const polyCtaHtml = polySym
+    ? `<a class="btn primary" href="https://sharp.monis.dpdns.org/perps/${encodeURIComponent(polySym)}" target="_blank" rel="noopener">🔥 View ${escHtml(polySym)} on Sharp Polymarket Terminal</a>`
+    : "";
+
+  const polyHighlightHtml = polyMarket
+    ? `<div class="pm-strip">
+        <div>
+          <span class="cat ${formatCategoryBadge(polyMarket.category).cls}">${escHtml(formatCategoryBadge(polyMarket.category).label)}</span>
+          <strong style="margin-left:8px">${escHtml(polySym)}</strong> on Polymarket Perps:
+          <span class="${polyMarket.fundingAprPct > 0 ? "pos" : polyMarket.fundingAprPct < 0 ? "neg" : "flat"}"><strong>${escHtml(formatApr(polyMarket.fundingAprPct))} APR</strong></span>
+          · OI <strong>${escHtml(formatUsd(polyMarket.oiUsd))}</strong>
+          · Traders <span class="pos">${escHtml(polyMarket.longCount)}L</span> / <span class="neg">${escHtml(polyMarket.shortCount)}S</span>${polyMarket.maxLeverage ? ` · ${escHtml(polyMarket.maxLeverage)}x max` : ""}
+        </div>
+        <a class="pm-link" href="https://sharp.monis.dpdns.org/perps/${encodeURIComponent(polySym)}" target="_blank" rel="noopener">Open ${escHtml(polySym)} Terminal &rarr;</a>
+      </div>`
+    : "";
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${escHtml(pageTitle)}</title>
+  <meta name="description" content="${escHtml(metaDesc)}">
+  <link rel="canonical" href="${escHtml(canonical)}">
+  <meta name="theme-color" content="#07090b">
+  <meta property="og:title" content="${escHtml(pageTitle)}">
+  <meta property="og:description" content="${escHtml(metaDesc)}">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="${escHtml(canonical)}">
+  <meta property="og:site_name" content="Moni Funding Radar">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="${escHtml(pageTitle)}">
+  <meta name="twitter:description" content="${escHtml(metaDesc)}">
+  <link rel="icon" type="image/svg+xml" href="${FAVICON_DATA_URI}">
+  <script type="application/ld+json">${jsonLd}</script>
+  <style>
+    :root{--bg:#07090b;--panel:#0d1014;--panel2:#12171e;--line:#1f2732;--text:#edeae0;--muted:#8d97a6;--emerald:#34d399;--amber:#f59e0b;--rose:#fb7185;--cyan:#38bdf8;--mono:"SFMono-Regular",ui-monospace,Menlo,Consolas,monospace;--sans:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif}
+    *{box-sizing:border-box}
+    body{margin:0;background:radial-gradient(960px 440px at 8% -8%,rgba(52,211,153,.09),transparent 60%),radial-gradient(820px 420px at 94% -4%,rgba(245,158,11,.07),transparent 58%),var(--bg);color:var(--text);font-family:var(--sans);line-height:1.5}
+    a{color:inherit}
+    .wrap{max-width:1200px;margin:0 auto;padding:20px 20px 56px}
+    .topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-bottom:16px;border-bottom:1px solid var(--line);margin-bottom:22px}
+    .brand{display:flex;align-items:center;gap:10px;text-decoration:none;font-family:var(--mono);font-size:12px;letter-spacing:.18em;font-weight:700}
+    .mark{width:28px;height:28px;border-radius:7px;background:var(--emerald);color:#06120e;display:grid;place-content:center;font-weight:800}
+    .nav{display:flex;gap:16px;flex-wrap:wrap;font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted)}
+    .nav a{text-decoration:none}.nav a:hover{color:var(--emerald)}
+    .eyebrow{display:inline-flex;align-items:center;gap:8px;padding:5px 11px;border-radius:999px;border:1px solid rgba(52,211,153,.3);background:rgba(52,211,153,.08);color:var(--emerald);font-family:var(--mono);font-size:11px;letter-spacing:.08em;text-transform:uppercase}
+    h1{margin:12px 0 10px;font-size:clamp(26px,4vw,38px);line-height:1.12;letter-spacing:-.02em}
+    .lede{max-width:860px;color:var(--muted);font-size:15px;margin:0 0 18px}
+    .cta-row{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0 22px}
+    .btn{display:inline-flex;align-items:center;gap:8px;padding:10px 14px;border-radius:9px;border:1px solid var(--line);background:var(--panel2);color:var(--text);text-decoration:none;font-size:13px;font-weight:600;cursor:pointer}
+    .btn:hover{border-color:var(--emerald);color:var(--emerald)}
+    .btn.primary{background:var(--emerald);border-color:var(--emerald);color:#06120e}
+    .btn.primary:hover{background:#5eead4;color:#06120e}
+    .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-bottom:20px}
+    .kpi{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+    .kpi-k{font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+    .kpi-v{font-family:var(--mono);font-size:22px;font-weight:700;margin-top:4px}
+    .kpi-s{font-size:12px;color:var(--muted);margin-top:3px}
+    .pm-strip{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:rgba(52,211,153,.07);border:1px solid rgba(52,211,153,.28);border-radius:12px;padding:12px 16px;margin-bottom:20px;font-size:13px}
+    .pm-link{font-family:var(--mono);font-size:12px;color:var(--emerald);text-decoration:none;font-weight:700}
+    .pm-link:hover{text-decoration:underline}
+    .panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden;margin-bottom:22px}
+    .panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px 18px;border-bottom:1px solid var(--line);background:var(--panel2)}
+    .panel-head h2{margin:0;font-size:16px}
+    .meta{font-family:var(--mono);font-size:11px;color:var(--muted)}
+    .table-wrap{overflow-x:auto}
+    table{width:100%;border-collapse:collapse;font-size:13px}
+    th,td{padding:11px 14px;border-bottom:1px solid rgba(255,255,255,.06);text-align:left;white-space:nowrap}
+    th{font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);background:rgba(255,255,255,.02)}
+    td.num,th.num{text-align:right;font-family:var(--mono)}
+    tr:hover td{background:rgba(255,255,255,.025)}
+    .pos{color:var(--emerald)}.neg{color:var(--rose)}.flat{color:var(--muted)}
+    .vtype{display:inline-block;padding:1px 6px;border-radius:5px;font-family:var(--mono);font-size:10px;font-weight:700;margin-left:6px}
+    .vtype-dex{background:rgba(52,211,153,.14);color:#34d399;border:1px solid rgba(52,211,153,.32)}
+    .vtype-cex{background:rgba(56,189,248,.13);color:#38bdf8;border:1px solid rgba(56,189,248,.3)}
+    .leg{display:inline-block;padding:1px 6px;border-radius:5px;font-family:var(--mono);font-size:10px;font-weight:700;margin-left:5px}
+    .leg-short{background:rgba(245,158,11,.16);color:#fbbf24;border:1px solid rgba(245,158,11,.36)}
+    .leg-long{background:rgba(52,211,153,.16);color:#34d399;border:1px solid rgba(52,211,153,.36)}
+    .intv{display:inline-block;padding:1px 5px;border-radius:4px;background:rgba(255,255,255,.06);color:var(--muted);font-size:10px;margin-left:4px}
+    .cat{display:inline-block;padding:2px 7px;border-radius:6px;font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:.06em}
+    .cat-preipo{background:rgba(245,158,11,.15);color:#fbbf24;border:1px solid rgba(245,158,11,.35)}
+    .cat-comm{background:rgba(56,189,248,.14);color:#38bdf8;border:1px solid rgba(56,189,248,.35)}
+    .cat-eq{background:rgba(167,139,250,.15);color:#c4b5fd;border:1px solid rgba(167,139,250,.35)}
+    .cat-idx{background:rgba(148,163,184,.16);color:#cbd5e1;border:1px solid rgba(148,163,184,.35)}
+    .cat-crypto{background:rgba(52,211,153,.14);color:#34d399;border:1px solid rgba(52,211,153,.35)}
+    .cat-other{background:rgba(255,255,255,.08);color:var(--muted)}
+    .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;margin-bottom:22px}
+    .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+    .card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+    .card h3{margin:0;font-size:14px}
+    .copy-btn{padding:4px 10px;border-radius:6px;border:1px solid var(--line);background:var(--panel2);color:var(--muted);font-family:var(--mono);font-size:11px;cursor:pointer}
+    .copy-btn:hover{border-color:var(--emerald);color:var(--emerald)}
+    pre{margin:0;padding:11px 12px;border-radius:8px;background:#07090b;border:1px solid var(--line);font-family:var(--mono);font-size:12px;color:var(--emerald);overflow-x:auto;white-space:pre-wrap;word-break:break-word}
+    .faq-list{display:grid;gap:12px;margin-bottom:22px}
+    .faq-item{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:15px 18px}
+    .faq-item h3{margin:0 0 6px;font-size:15px}
+    .faq-item p{margin:0;font-size:13.5px;color:var(--muted)}
+    .chips{display:flex;gap:8px;flex-wrap:wrap;padding:16px 18px}
+    .chip{padding:7px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);color:var(--text);text-decoration:none;font-family:var(--mono);font-size:12px}
+    .chip:hover,.chip-active{border-color:var(--emerald);color:var(--emerald);background:rgba(52,211,153,.1)}
+    footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <a class="brand" href="/"><span class="mark">F</span><span>FUNDINGRADAR</span></a>
+      <nav class="nav" aria-label="Primary">
+        <a href="/">8-Venue Arb Dashboard</a>
+        <a href="/polymarket-perps-funding">Polymarket Perps (89)</a>
+        <a href="/mcp">Free MCP</a>
+        <a href="/llms.txt">LLMs.txt</a>
+      </nav>
+    </header>
+
+    <section>
+      <div class="eyebrow">Live Cross-Venue Funding · ${escHtml(venueRows.length)} Active Venue${venueRows.length === 1 ? "" : "s"} · Zero Auth</div>
+      <h1>${escHtml(sym)} Live Perpetual Funding Rate &amp; Carry Arbitrage</h1>
+      <p class="lede">${escHtml(metaDesc)}</p>
+      <div class="cta-row">
+        ${polyCtaHtml}
+        <a class="btn${polySym ? "" : " primary"}" href="https://sharp.monis.dpdns.org/copy-whales" target="_blank" rel="noopener">🐋 Trade Polymarket Whales (CLOB V2)</a>
+        <a class="btn" href="https://route.monis.dpdns.org/bridge/base-to-polygon" target="_blank" rel="noopener">🌉 Bridge Collateral via AgentRoute (59 Chains)</a>
+        <a class="btn" href="https://swap.monis.dpdns.org/" target="_blank" rel="noopener">🛡️ Swap on Solana via MoniSwap</a>
+      </div>
+    </section>
+
+    ${polyHighlightHtml}
+
+    <section class="kpis" aria-label="${escHtml(sym)} Funding Summary">
+      <div class="kpi">
+        <div class="kpi-k">${spread ? "Best Carry Spread (Gross)" : "Live Funding APR"}</div>
+        <div class="kpi-v ${spread ? "pos" : highest?.apr > 0 ? "pos" : highest?.apr < 0 ? "neg" : "flat"}">${escHtml(spread ? formatApr(spread.grossSpreadApr) : formatApr(highest?.apr || 0))}</div>
+        <div class="kpi-s">${spread ? `7d Net ${escHtml(formatApr(spread.netSpreadApr))} · Short ${escHtml(highest.label)} / Long ${escHtml(lowest.label)}` : `${escHtml(highest?.label || "Polymarket Perps")} (${escHtml(formatRatePct(highest?.rate1h || 0))} / 1h)`}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-k">Venues Compared</div>
+        <div class="kpi-v">${escHtml(venueRows.length)} / ${escHtml(Math.max(8, activeVenuesCount))}</div>
+        <div class="kpi-s">Highest: ${escHtml(highest?.label || "—")} (${escHtml(formatApr(highest?.apr || 0))})</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-k">Mark Price</div>
+        <div class="kpi-v">${escHtml(formatSeoPrice(markPrice))}</div>
+        <div class="kpi-s">Updated ${escHtml(fetchedAt)}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-k">Tracked Open Interest</div>
+        <div class="kpi-v">${escHtml(totalOiUsd > 0 ? formatUsd(totalOiUsd) : "—")}</div>
+        <div class="kpi-s">${polyMarket ? `Polymarket OI ${escHtml(formatUsd(polyMarket.oiUsd))}` : "Aggregated across live perp feeds"}</div>
+      </div>
+    </section>
+
+    <section class="panel" id="venues-table">
+      <div class="panel-head">
+        <h2>${escHtml(sym)} Cross-Venue Funding Rates (Sorted by Annualized APR)</h2>
+        <span class="meta">1h &amp; 8h normalized rates · Short highest APR / Long lowest APR</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Venue</th>
+              <th class="num">1h Rate</th>
+              <th class="num">8h Rate</th>
+              <th class="num">Annualized APR</th>
+              <th class="num">Mark Price</th>
+              <th class="num">Open Interest (USD)</th>
+            </tr>
+          </thead>
+          <tbody>${tableRowsHtml}</tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="grid2" aria-label="Copyable Free MCP Snippets">
+      <div class="card">
+        <div class="card-head">
+          <h3>MCP: ${escHtml(mcpToolName)} (${escHtml(mcpAliasName)})</h3>
+          <button type="button" class="copy-btn" data-copy-target="mcp-code-1">Copy</button>
+        </div>
+        <pre id="mcp-code-1">${escHtml(mcpCurlSnippet)}</pre>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3>MCP: get_polymarket_perps_funding (funding_polymarket_perps)</h3>
+          <button type="button" class="copy-btn" data-copy-target="mcp-code-2">Copy</button>
+        </div>
+        <pre id="mcp-code-2">${escHtml(mcpPmCurlSnippet)}</pre>
+      </div>
+    </section>
+
+    <section class="faq-list" aria-label="Frequently Asked Questions">
+      <div class="faq-item">
+        <h3>Which exchange has the highest or lowest ${escHtml(sym)} funding rate right now?</h3>
+        <p>${escHtml(faq1Answer)}</p>
+      </div>
+      <div class="faq-item">
+        <h3>Can I compare ${escHtml(sym)} on Polymarket Perps vs Hyperliquid/Binance/Bybit?</h3>
+        <p>${escHtml(faq2Answer)}</p>
+      </div>
+      <div class="faq-item">
+        <h3>How do I fetch live ${escHtml(sym)} funding via MCP?</h3>
+        <p>${escHtml(faq3Answer)}</p>
+      </div>
+    </section>
+
+    <section class="panel" aria-label="Related Funding Pages">
+      <div class="panel-head">
+        <h2>Related Cross-Venue Funding Pages</h2>
+        <span class="meta">Live SSR funding &amp; carry arbitrage pages</span>
+      </div>
+      <div class="chips">${relatedChipsHtml}</div>
+    </section>
+
+    <footer>
+      <span>Live read-only perpetual funding analytics by Moni Funding Radar. Zero KYC, non-custodial, not financial advice.</span>
+      <span><a href="/">Dashboard</a> · <a href="/polymarket-perps-funding">Polymarket Perps</a> · <a href="/sitemap.xml">Sitemap</a></span>
+    </footer>
+  </div>
+  <script>
+    (function () {
+      document.addEventListener("click", function (ev) {
+        var btn = ev.target && ev.target.closest ? ev.target.closest("button[data-copy-target]") : null;
+        if (!btn) return;
+        var el = document.getElementById(btn.getAttribute("data-copy-target") || "");
+        if (!el || !navigator.clipboard || !navigator.clipboard.writeText) return;
+        navigator.clipboard.writeText(el.textContent || "").then(function () {
+          var orig = btn.textContent;
+          btn.textContent = "Copied";
+          setTimeout(function () { btn.textContent = orig; }, 1400);
+        }, function () {});
+      });
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+async function handleSymbolFundingSeo(request, env, rawSegment) {
+  let decoded = rawSegment;
+  try {
+    decoded = decodeURIComponent(rawSegment);
+  } catch {
+    return new Response(
+      request.method === "HEAD" ? null : renderSymbolFundingNotFoundHtml(rawSegment),
+      { status: 404, headers: { ...HTML_HEADERS, "cache-control": "public, max-age=60" } }
+    );
+  }
+
+  const sym = normalizeFundingRouteSymbol(decoded);
+  if (!sym) {
+    return new Response(
+      request.method === "HEAD" ? null : renderSymbolFundingNotFoundHtml(decoded),
+      { status: 404, headers: { ...HTML_HEADERS, "cache-control": "public, max-age=60" } }
+    );
+  }
+
+  let snapshot = null;
+  let pmData = null;
+  try {
+    snapshot = await getSnapshot(env);
+    pmData = snapshot?.polymarketPerps || null;
+  } catch {
+    try {
+      pmData = await getPolymarketPerpsData(env);
+    } catch {
+      pmData = null;
+    }
+  }
+
+  const coin = snapshot?.coins?.[sym] || null;
+  const polyMarket = findPolymarketPerpForSymbol(pmData?.markets, sym);
+  const venueRows = buildSymbolVenueRows(coin, polyMarket);
+
+  if (!venueRows.length) {
+    return new Response(
+      request.method === "HEAD" ? null : renderSymbolFundingNotFoundHtml(sym),
+      { status: 404, headers: { ...HTML_HEADERS, "cache-control": "public, max-age=60" } }
+    );
+  }
+
+  const html = renderSymbolFundingSeoHtml(sym, {
+    coin,
+    polyMarket,
+    fetchedAt: snapshot?.fetchedAt || pmData?.fetchedAt || new Date().toISOString(),
+    activeVenuesCount: snapshot?.activeVenuesCount || 8
+  });
+
+  return new Response(request.method === "HEAD" ? null : html, {
+    status: 200,
+    headers: { ...HTML_HEADERS, "cache-control": "public, max-age=30" }
   });
 }
 
@@ -4090,7 +4705,13 @@ async function mcpHandle(message, request, env) {
   if (method === "tools/list") return mcpOk(id, { tools: MCP_TOOLS });
 
   if (method === "tools/call") {
-    const name = params?.name;
+    const rawName = params?.name;
+    const name =
+      rawName === "funding_get_rates"
+        ? "get_symbol_funding_rates"
+        : rawName === "funding_polymarket_perps"
+          ? "get_polymarket_perps_funding"
+          : rawName;
     const args = params?.arguments && typeof params.arguments === "object" ? params.arguments : {};
     if (
       name !== "get_top_funding_arbs" &&
@@ -4098,7 +4719,7 @@ async function mcpHandle(message, request, env) {
       name !== "get_pro_funding_arbs" &&
       name !== "get_polymarket_perps_funding"
     ) {
-      return mcpErr(id, -32602, `Unknown tool: ${String(name)}`);
+      return mcpErr(id, -32602, `Unknown tool: ${String(rawName)}`);
     }
 
     if (name === "get_polymarket_perps_funding") {
@@ -4460,6 +5081,7 @@ Cross-venue perpetual futures funding rate & basis arbitrage radar, real-time Di
 ## Endpoints
 - GET ${BASE_URL}/ — Live dark quant dashboard
 - GET ${BASE_URL}/polymarket-perps-funding — Live server-rendered Polymarket Perps funding rates & OI page (89 markets)
+- GET ${BASE_URL}/funding/{symbol} — Live server-rendered cross-venue funding & carry arbitrage page for any symbol (e.g. /funding/BTC, /funding/ETH, /funding/SOL, /funding/OPENAI, /funding/H100, /funding/NVDA)
 - GET ${BASE_URL}/api/health — Service health, venues, storage, alerts config
 - GET ${BASE_URL}/api/opportunities — Free top-12 spreads (supports minOiUsd, minApr, dexOnly, symbol)
 - GET ${BASE_URL}/api/polymarket-perps — All 89 Polymarket Perps markets with 1h funding rate, APR %, OI USD, L/S counts (supports category, sort, symbol, limit)
@@ -4491,6 +5113,7 @@ const SITEMAP_XML = `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url><loc>${BASE_URL}/</loc><changefreq>hourly</changefreq><priority>1.0</priority></url>
   <url><loc>${BASE_URL}/polymarket-perps-funding</loc><changefreq>hourly</changefreq><priority>0.9</priority></url>
+  ${CURATED_FUNDING_SYMBOLS.map((sym) => `<url><loc>${BASE_URL}/funding/${sym}</loc><changefreq>hourly</changefreq><priority>0.8</priority></url>`).join("\n  ")}
   <url><loc>${BASE_URL}/openapi.json</loc><changefreq>weekly</changefreq><priority>0.6</priority></url>
   <url><loc>${BASE_URL}/llms.txt</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>${BASE_URL}/server.json</loc><changefreq>weekly</changefreq><priority>0.6</priority></url>
@@ -4511,7 +5134,7 @@ const SERVER_JSON = {
   ]
 };
 
-const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#07090b"/><rect x="4" y="4" width="56" height="56" rx="11" fill="none" stroke="#34d399" stroke-width="2.5"/><path d="M18 44V20h26v6H25v5h15v6H25v7z" fill="#34d399"/><circle cx="46" cy="42" r="5" fill="#f59e0b"/></svg>`;
+const FAVICON_SVG = FAVICON_SVG_SOURCE;
 
 /* ------------------------------------------------------------------ */
 /* Worker Fetch Router                                                 */
@@ -4542,6 +5165,14 @@ export async function fetch(request, env = {}, ctx = {}) {
       return handlePolymarketPerpsSeo(request, env);
     }
 
+    if (path.startsWith("/funding/")) {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET for symbol funding pages.");
+      }
+      const rawSeg = path.slice("/funding/".length);
+      return handleSymbolFundingSeo(request, env, rawSeg);
+    }
+
     if (path === "/api" || path === "/api/") {
       return jsonResponse({
         ok: true,
@@ -4552,6 +5183,7 @@ export async function fetch(request, env = {}, ctx = {}) {
           freeOpportunities: "/api/opportunities",
           polymarketPerps: "/api/polymarket-perps",
           polymarketPerpsPage: "/polymarket-perps-funding",
+          symbolFundingPage: "/funding/{symbol}",
           proOpportunities: "/api/pro/opportunities",
           proAlerts: "/api/pro/alerts",
           proAlertsTest: "POST /api/pro/alerts/test",
@@ -4756,8 +5388,11 @@ export async function fetch(request, env = {}, ctx = {}) {
     if (path === "/server.json") {
       return jsonResponse(SERVER_JSON, 200, { "cache-control": "public, max-age=300" });
     }
-    if (path === "/favicon.svg") {
-      return new Response(FAVICON_SVG, {
+    if (path === "/favicon.svg" || path === "/favicon.ico") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET for favicon.");
+      }
+      return new Response(request.method === "HEAD" ? null : FAVICON_SVG, {
         status: 200,
         headers: {
           "content-type": "image/svg+xml",

@@ -12,6 +12,9 @@ import worker, {
   filterOpportunities,
   parsePolymarketPerps,
   filterPolymarketPerps,
+  escHtml,
+  CURATED_FUNDING_SYMBOLS,
+  renderSymbolFundingSeoHtml,
   loadSnapshot,
   signKey,
   verifyKey,
@@ -1752,5 +1755,179 @@ describe("FundingRadar — Build Integrity & LIVE Read-Only Smoke Test", () => {
     assert.equal(headRes.status, 200);
     assert.equal(headRes.headers.get("content-type"), "text/plain; charset=utf-8");
     assert.equal((await headRes.text()).length, 0);
+  });
+});
+
+describe("FundingRadar — Programmatic /funding/<symbol> SEO Pages & 35-URL Sitemap", () => {
+  const realFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    __resetSnapshotCache();
+    __resetMemoryStore();
+  });
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  it("GET /funding/BTC serves 200 SSR HTML with canonical, WebPage+FAQPage JSON-LD, sorted cross-venue table, CTAs, and strict XSS escaping", async () => {
+    const { impl } = mockUpstreamFetch();
+    globalThis.fetch = impl;
+    const env = { SIGNING_SECRET: TEST_SECRET, FUNDING_KV: createMockKv() };
+
+    const res = await worker.fetch(new Request("https://funding.monis.dpdns.org/funding/btc"), env);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type"), /text\/html/);
+    const csp = res.headers.get("content-security-policy") || "";
+    assert.match(csp, /script-src[^;]*https:\/\/static\.cloudflareinsights\.com/);
+    const html = await res.text();
+
+    assert.match(html, /<title>BTC Live Perpetual Funding Rate &amp; Carry Arbitrage Across 8 Venues \| Moni Funding Radar<\/title>/);
+    assert.match(html, /<link rel="canonical" href="https:\/\/funding\.monis\.dpdns\.org\/funding\/BTC">/);
+    assert.match(html, /<meta property="og:url" content="https:\/\/funding\.monis\.dpdns\.org\/funding\/BTC">/);
+    assert.match(html, /<meta name="twitter:card" content="summary">/);
+    assert.match(html, /<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,/);
+
+    // Structured JSON-LD contains both WebPage and FAQPage with all 3 questions
+    const ldMatch = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+    assert.ok(ldMatch, "JSON-LD script tag must be present");
+    const ld = JSON.parse(ldMatch[1]);
+    const graph = ld["@graph"] || [];
+    assert.ok(graph.some((n) => n["@type"] === "WebPage" && n.url === "https://funding.monis.dpdns.org/funding/BTC"));
+    const faq = graph.find((n) => n["@type"] === "FAQPage");
+    assert.ok(faq && Array.isArray(faq.mainEntity) && faq.mainEntity.length === 3);
+    assert.match(faq.mainEntity[0].name, /highest or lowest BTC funding rate/i);
+    assert.match(faq.mainEntity[1].name, /Polymarket Perps vs Hyperliquid\/Binance\/Bybit/i);
+    assert.match(faq.mainEntity[2].name, /fetch live BTC funding via MCP/i);
+
+    // Cross-venue table, spread, and CTAs
+    assert.match(html, /Hyperliquid/);
+    assert.match(html, /Polymarket Perps/);
+    assert.match(html, /SHORT LEG/);
+    assert.match(html, /LONG LEG/);
+    assert.match(html, /https:\/\/sharp\.monis\.dpdns\.org\/perps\/BTC-USD/);
+    assert.match(html, /https:\/\/sharp\.monis\.dpdns\.org\/copy-whales/);
+    assert.match(html, /https:\/\/route\.monis\.dpdns\.org\/bridge\/base-to-polygon/);
+    assert.match(html, /https:\/\/swap\.monis\.dpdns\.org\//);
+    assert.match(html, /https:\/\/funding\.monis\.dpdns\.org\/mcp/);
+    assert.match(html, /funding_get_rates/);
+
+    // 10 related funding chips
+    for (const sym of ["BTC", "ETH", "SOL", "AAVE", "HYPE", "DOGE", "SUI", "OPENAI", "H100", "NVDA"]) {
+      assert.ok(html.includes(`href="/funding/${sym}"`), `missing related link for ${sym}`);
+    }
+
+    // Strict escHtml() XSS escaping check (both helper & rendered HTML with hostile venue label)
+    assert.equal(escHtml(`<script>"'&</script>`), "&lt;script&gt;&quot;&#39;&amp;&lt;/script&gt;");
+    const xssHtml = renderSymbolFundingSeoHtml("BTC", {
+      coin: {
+        symbol: "BTC",
+        markPrice: 50000,
+        ratesByVenue: {
+          evil: { venue: "evil", label: `</script><img src=x onerror=alert(1)>`, type: "dex", apr: 12.3, rate: 0.0001, intervalHours: 1 }
+        }
+      }
+    });
+    assert.doesNotMatch(xssHtml, /<img src=x onerror=alert\(1\)>/);
+    assert.match(xssHtml, /&lt;\/script&gt;&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.doesNotMatch(xssHtml, /<\/script><img/);
+  });
+
+  it("GET /funding/OPENAI matches Polymarket Perps OPENAI-USD and links to sharp.monis.dpdns.org/perps/OPENAI-USD", async () => {
+    const { impl } = mockUpstreamFetch();
+    globalThis.fetch = impl;
+    const env = { SIGNING_SECRET: TEST_SECRET, FUNDING_KV: createMockKv() };
+
+    const res = await worker.fetch(new Request("https://funding.monis.dpdns.org/funding/OPENAI"), env);
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /<link rel="canonical" href="https:\/\/funding\.monis\.dpdns\.org\/funding\/OPENAI">/);
+    assert.match(html, /OPENAI-USD/);
+    assert.match(html, /Polymarket Perps/);
+    assert.match(html, /https:\/\/sharp\.monis\.dpdns\.org\/perps\/OPENAI-USD/);
+    assert.match(html, /View OPENAI-USD on Sharp Polymarket Terminal/);
+
+    // HEAD request succeeds with empty body
+    const headRes = await worker.fetch(new Request("https://funding.monis.dpdns.org/funding/OPENAI", { method: "HEAD" }), env);
+    assert.equal(headRes.status, 200);
+    assert.equal((await headRes.text()).length, 0);
+  });
+
+  it("GET /funding/NONEXISTENT999 and invalid XSS symbols return 404 clean HTML with noindex", async () => {
+    const { impl } = mockUpstreamFetch();
+    globalThis.fetch = impl;
+    const env = { SIGNING_SECRET: TEST_SECRET, FUNDING_KV: createMockKv() };
+
+    const missingRes = await worker.fetch(
+      new Request("https://funding.monis.dpdns.org/funding/NONEXISTENT999"),
+      env
+    );
+    assert.equal(missingRes.status, 404);
+    assert.match(missingRes.headers.get("content-type"), /text\/html/);
+    const missingHtml = await missingRes.text();
+    assert.match(missingHtml, /<meta name="robots" content="noindex, follow">/);
+    assert.match(missingHtml, /href="\/"/);
+    assert.match(missingHtml, /href="\/polymarket-perps-funding"/);
+
+    const xssRes = await worker.fetch(
+      new Request("https://funding.monis.dpdns.org/funding/%3Cscript%3Ealert(1)%3C%2Fscript%3E"),
+      env
+    );
+    assert.equal(xssRes.status, 404);
+    const xssHtml = await xssRes.text();
+    assert.match(xssHtml, /<meta name="robots" content="noindex, follow">/);
+    assert.doesNotMatch(xssHtml, /<script>alert\(1\)<\/script>/);
+    assert.match(xssHtml, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  });
+
+  it("GET /sitemap.xml contains >= 35 URLs including /funding/BTC and /funding/OPENAI, plus /favicon.ico returns 200 and internal links exist", async () => {
+    const { impl } = mockUpstreamFetch();
+    globalThis.fetch = impl;
+    const env = { SIGNING_SECRET: TEST_SECRET, FUNDING_KV: createMockKv() };
+
+    assert.equal(CURATED_FUNDING_SYMBOLS.length, 30);
+    const sitemapRes = await worker.fetch(new Request("https://funding.monis.dpdns.org/sitemap.xml"), env);
+    assert.equal(sitemapRes.status, 200);
+    const xml = await sitemapRes.text();
+    const locs = [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+    assert.ok(locs.length >= 35, `expected >= 35 sitemap URLs, got ${locs.length}`);
+    assert.ok(locs.includes("https://funding.monis.dpdns.org/funding/BTC"));
+    assert.ok(locs.includes("https://funding.monis.dpdns.org/funding/OPENAI"));
+    assert.ok(locs.includes("https://funding.monis.dpdns.org/funding/H100"));
+    assert.ok(locs.includes("https://funding.monis.dpdns.org/funding/NVDA"));
+
+    // /favicon.ico returns 200 on GET and HEAD
+    const favGet = await worker.fetch(new Request("https://funding.monis.dpdns.org/favicon.ico"), env);
+    assert.equal(favGet.status, 200);
+    assert.match(favGet.headers.get("content-type"), /image\/svg\+xml/);
+    const favHead = await worker.fetch(new Request("https://funding.monis.dpdns.org/favicon.ico", { method: "HEAD" }), env);
+    assert.equal(favHead.status, 200);
+
+    // Internal links from / and /polymarket-perps-funding to /funding/<SYM>
+    const homeHtml = await (await worker.fetch(new Request("https://funding.monis.dpdns.org/"), env)).text();
+    assert.match(homeHtml, /href="\/funding\/BTC"/);
+    assert.match(homeHtml, /href="\/funding\/OPENAI"/);
+    const pmHtml = await (await worker.fetch(new Request("https://funding.monis.dpdns.org/polymarket-perps-funding"), env)).text();
+    assert.match(pmHtml, /href="\/funding\/BTC"/);
+    assert.match(pmHtml, /href="\/funding\/OPENAI"/);
+
+    // MCP alias support for funding_get_rates & funding_polymarket_perps
+    const mcpAliasRes = await (
+      await worker.fetch(
+        new Request("https://funding.monis.dpdns.org/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 91,
+            method: "tools/call",
+            params: { name: "funding_get_rates", arguments: { symbol: "BTC" } }
+          })
+        }),
+        env
+      )
+    ).json();
+    assert.equal(mcpAliasRes.result.structuredContent.ok, true);
+    assert.equal(mcpAliasRes.result.structuredContent.symbol, "BTC");
   });
 });
