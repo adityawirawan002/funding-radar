@@ -1,9 +1,9 @@
 {
   "name": "funding-radar",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "FundingRadar — Cross-venue perp funding rate & basis arbitrage radar API, free MCP server, dark quant dashboard, and real-time Discord/Telegram push alerts. Zero runtime dependencies.",
+  "description": "8-venue perp funding rate arbitrage radar & MCP including Polymarket Perps (89 Pre-IPO, GPU, Equity & Crypto markets), Hyperliquid, Binance, Bybit, Lighter, dYdX, Aster, and Gate.io.",
   "license": "MIT",
   "bin": {
     "funding-radar-mcp": "./bin/funding-radar-mcp.mjs"

@@ -10,7 +10,7 @@
 [![M8ven Trust](https://m8ven.ai/badge/mcp/adityawirawan002/funding-radar)](https://m8ven.ai/mcp/adityawirawan002/funding-radar?s=readme)
 [![M8ven Score](https://m8ven.ai/badge/mcp/adityawirawan002-funding-radar-ae64p8?v=5a05fb1a619703c287f6cd15e02fe906)](https://m8ven.ai/mcp/adityawirawan002-funding-radar-ae64p8?s=readme)
 
-**Cross-venue perpetual futures funding rate & basis arbitrage radar, real-time Discord/Telegram push alerts, and free MCP server (v1.0.0).**
+**8-venue perp funding rate arbitrage radar & MCP including Polymarket Perps (89 Pre-IPO, GPU, Equity & Crypto markets), Hyperliquid, Binance, Bybit, Lighter, dYdX, Aster, and Gate.io (v1.1.0).**
 
 
 Live target: **https://funding.monis.dpdns.org**

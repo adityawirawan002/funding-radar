@@ -1,9 +1,14 @@
 {
-  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.adityawirawan002/funding-radar",
-  "description": "Cross-venue perp funding rate arbitrage radar API, MCP, and Discord/Telegram alerts.",
-  "version": "1.0.0",
+  "title": "FundingRadar — 8-Venue Perp Funding Arbitrage & Polymarket Perps MCP",
+  "description": "8-venue perp funding arb MCP: Polymarket Perps (89 Pre-IPO/GPU/Crypto), HL, Binance, Bybit & dYdX.",
+  "version": "1.1.0",
   "websiteUrl": "https://funding.monis.dpdns.org",
+  "repository": {
+    "url": "https://github.com/adityawirawan002/funding-radar",
+    "source": "github"
+  },
   "remotes": [
     {
       "type": "streamable-http",
