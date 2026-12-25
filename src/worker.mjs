@@ -25,7 +25,9 @@ const UPSTREAMS = {
   asterInfo: "https://fapi.asterdex.com/fapi/v1/fundingInfo",
   bitgetTickers: "https://api.bitget.com/api/v2/mix/market/tickers?productType=USDT-FUTURES",
   bitgetContracts: "https://api.bitget.com/api/v2/mix/market/contracts?productType=USDT-FUTURES",
-  gateContracts: "https://api.gateio.ws/api/v4/futures/usdt/contracts"
+  gateContracts: "https://api.gateio.ws/api/v4/futures/usdt/contracts",
+  polymarketInstruments: "https://api.perpetuals.polymarket.com/v1/info/instruments",
+  polymarketTickers: "https://api.perpetuals.polymarket.com/v1/info/tickers"
 };
 
 export const VENUES = {
@@ -92,6 +94,15 @@ export const VENUES = {
     defaultIntervalHours: 8,
     takerFeeBps: 5.0,
     url: "https://www.gate.io/futures/USDT"
+  },
+  polymarket_perps: {
+    id: "polymarket_perps",
+    label: "Polymarket Perps",
+    type: "dex",
+    isDex: true,
+    defaultIntervalHours: 1,
+    takerFeeBps: 5.0,
+    url: "https://perpetuals.polymarket.com"
   }
 };
 
@@ -183,7 +194,7 @@ const HTML_HEADERS = {
   "referrer-policy": "strict-origin-when-cross-origin",
   "x-frame-options": "DENY",
   "content-security-policy":
-    "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 };
 
 /* ------------------------------------------------------------------ */
@@ -724,7 +735,7 @@ export function normalizeSymbol(raw, venueHint = "") {
   // Reject dated delivery futures or synthetic shield wrappers
   if (/-\d{6}$/.test(s) || /^SHIELD/i.test(s)) return null;
 
-  if (venueHint === "dydx") {
+  if (venueHint === "dydx" || venueHint === "polymarket_perps") {
     if (!/-USD$/i.test(s)) return null;
     s = s.slice(0, -4);
   } else if (venueHint === "gate") {
@@ -742,6 +753,10 @@ export function normalizeSymbol(raw, venueHint = "") {
 
   // Hyperliquid 1000x prefix (`kPEPE`, `kSHIB`, `kBONK`, `kFLOKI`, ...)
   if (/^k[A-Z]{2,}$/.test(s)) {
+    s = s.slice(1);
+  }
+  // Polymarket Perps uppercase 1000x meme prefix (`KPEPE-USD` -> `PEPE`)
+  if (venueHint === "polymarket_perps" && /^K(PEPE|BONK|SHIB|FLOKI|LUNC|NEIRO)$/i.test(s)) {
     s = s.slice(1);
   }
 
@@ -1016,9 +1031,203 @@ async function timedFetch(label, fn) {
 }
 
 let snapshotCache = { at: 0, promise: null, data: null };
+let polymarketPerpsCache = { at: 0, promise: null, data: null };
 
 export function __resetSnapshotCache() {
   snapshotCache = { at: 0, promise: null, data: null };
+  polymarketPerpsCache = { at: 0, promise: null, data: null };
+}
+
+function parseFundingIntervalHours(interval, fallback = 1) {
+  if (typeof interval === "number" && Number.isFinite(interval) && interval > 0) {
+    return interval;
+  }
+  const m = String(interval || "").trim().match(/^(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours|m|min|s)?$/i);
+  if (!m) return fallback;
+  const n = Number(m[1]);
+  const unit = (m[2] || "h").toLowerCase();
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  if (unit === "m" || unit === "min") return n / 60;
+  if (unit === "s") return n / 3600;
+  return n;
+}
+
+/**
+ * Join Polymarket Perps /v1/info/instruments and /v1/info/tickers into normalized
+ * market records with 1-hour funding rate, annualized APR %, OI USD, and L/S counts.
+ */
+export function parsePolymarketPerps(instruments, tickers, fetchedAt = new Date().toISOString()) {
+  const instById = new Map();
+  const instBySymbol = new Map();
+  for (const inst of Array.isArray(instruments) ? instruments : []) {
+    if (!inst || typeof inst !== "object") continue;
+    if (inst.instrument_id !== undefined && inst.instrument_id !== null) {
+      instById.set(String(inst.instrument_id), inst);
+    }
+    if (inst.symbol) {
+      instBySymbol.set(String(inst.symbol).toUpperCase(), inst);
+    }
+  }
+
+  const markets = [];
+  const categories = {};
+  let totalOiUsd = 0;
+  let totalLongCount = 0;
+  let totalShortCount = 0;
+
+  for (const t of Array.isArray(tickers) ? tickers : []) {
+    if (!t || typeof t !== "object" || !t.symbol) continue;
+    const symbol = String(t.symbol).trim().toUpperCase();
+    const inst =
+      instById.get(String(t.instrument_id ?? "")) || instBySymbol.get(symbol) || null;
+    const category = String(inst?.category || "other").trim().toLowerCase() || "other";
+    const intervalHours = parseFundingIntervalHours(inst?.funding_interval, 1);
+    const markPrice = toNum(t.mark_price || t.last_price || t.index_price);
+    const indexPrice = toNum(t.index_price);
+    const lastPrice = toNum(t.last_price);
+    const openInterestBase = toNum(t.open_interest);
+    const oiUsd = round2(openInterestBase > 0 && markPrice > 0 ? openInterestBase * markPrice : 0);
+    const longCount = Math.max(0, Math.floor(toNum(t.long_count)));
+    const shortCount = Math.max(0, Math.floor(toNum(t.short_count)));
+    const fundingRate1h = toNum(t.funding_rate);
+    const apr = rateToAprPct(fundingRate1h, intervalHours);
+    const fundingAprPct = apr !== null ? apr : 0;
+    const normalizedCrypto =
+      category === "crypto" ? normalizeSymbol(symbol, "polymarket_perps") : null;
+
+    categories[category] = (categories[category] || 0) + 1;
+    totalOiUsd += oiUsd;
+    totalLongCount += longCount;
+    totalShortCount += shortCount;
+
+    markets.push({
+      instrumentId: t.instrument_id ?? inst?.instrument_id ?? null,
+      symbol,
+      displaySymbol: String(inst?.display_symbol || symbol),
+      baseAsset: String(inst?.base_asset || symbol.replace(/-USD$/i, "")),
+      normalizedSymbol: normalizedCrypto,
+      category,
+      markPrice,
+      indexPrice: indexPrice || null,
+      lastPrice: lastPrice || null,
+      openInterestBase: round4(openInterestBase),
+      oiUsd,
+      longCount,
+      shortCount,
+      fundingRate1h,
+      fundingAprPct,
+      fundingInterval: String(inst?.funding_interval || "1h"),
+      intervalHours,
+      maxLeverage: toNum(inst?.max_leverage) || null,
+      nextFunding: t.next_funding ? Number(t.next_funding) : null,
+      timestamp: t.timestamp ? Number(t.timestamp) : null
+    });
+  }
+
+  markets.sort((a, b) => Math.abs(b.fundingAprPct) - Math.abs(a.fundingAprPct) || b.oiUsd - a.oiUsd);
+
+  const topAbs = markets[0] || null;
+  const topPos = markets.reduce((best, m) => (!best || m.fundingAprPct > best.fundingAprPct ? m : best), null);
+  const topNeg = markets.reduce((best, m) => (!best || m.fundingAprPct < best.fundingAprPct ? m : best), null);
+  const topOi = markets.reduce((best, m) => (!best || m.oiUsd > best.oiUsd ? m : best), null);
+
+  return {
+    fetchedAt,
+    venue: "polymarket_perps",
+    venueLabel: VENUES.polymarket_perps.label,
+    isDex: true,
+    fundingInterval: "1h",
+    totalMarkets: markets.length,
+    stats: {
+      totalMarkets: markets.length,
+      totalOiUsd: round2(totalOiUsd),
+      totalLongCount,
+      totalShortCount,
+      categories,
+      topAbsAprSymbol: topAbs?.symbol || null,
+      topAbsAprPct: topAbs?.fundingAprPct ?? 0,
+      topPositiveAprSymbol: topPos?.symbol || null,
+      topPositiveAprPct: topPos?.fundingAprPct ?? 0,
+      topNegativeAprSymbol: topNeg?.symbol || null,
+      topNegativeAprPct: topNeg?.fundingAprPct ?? 0,
+      topOiSymbol: topOi?.symbol || null,
+      topOiUsd: topOi?.oiUsd ?? 0
+    },
+    markets
+  };
+}
+
+export function filterPolymarketPerps(markets, { category = "all", sort = "apr", symbol = "", limit = 100 } = {}) {
+  const cat = String(category || "all").trim().toLowerCase();
+  const symQ = String(symbol || "").trim().toUpperCase();
+  const sortKey = String(sort || "apr").trim().toLowerCase();
+  const maxRows = intParam(limit, 100, 1, 200);
+
+  let out = (Array.isArray(markets) ? markets : []).filter((m) => {
+    if (cat && cat !== "all") {
+      if (cat === "gpu") {
+        if (m.category !== "commodity" || !/^(H100|H200|B200|B300)/i.test(m.symbol)) return false;
+      } else if (cat === "gpu_commodity") {
+        if (m.category !== "commodity") return false;
+      } else if (cat === "equities") {
+        if (m.category !== "equity" && m.category !== "index") return false;
+      } else if (m.category !== cat) {
+        return false;
+      }
+    }
+    if (symQ) {
+      const hay = `${m.symbol} ${m.displaySymbol} ${m.baseAsset} ${m.category}`.toUpperCase();
+      if (!hay.includes(symQ)) return false;
+    }
+    return true;
+  });
+
+  out = out.slice();
+  if (sortKey === "oi" || sortKey === "oiusd") {
+    out.sort((a, b) => b.oiUsd - a.oiUsd || Math.abs(b.fundingAprPct) - Math.abs(a.fundingAprPct));
+  } else if (sortKey === "rate") {
+    out.sort((a, b) => b.fundingAprPct - a.fundingAprPct || b.oiUsd - a.oiUsd);
+  } else {
+    out.sort((a, b) => Math.abs(b.fundingAprPct) - Math.abs(a.fundingAprPct) || b.oiUsd - a.oiUsd);
+  }
+  return out.slice(0, maxRows);
+}
+
+export async function loadPolymarketPerps(env = {}) {
+  const fetchedAt = new Date().toISOString();
+  const timeoutMs = Number(env.UPSTREAM_TIMEOUT_MS || 7000);
+  const [instRes, tickRes] = await Promise.all([
+    timedFetch("polymarket_instruments", () => fetchJson(UPSTREAMS.polymarketInstruments, { timeoutMs })),
+    timedFetch("polymarket_tickers", () => fetchJson(UPSTREAMS.polymarketTickers, { timeoutMs }))
+  ]);
+  if (!tickRes.ok || !Array.isArray(tickRes.data)) {
+    throw new Error(tickRes.error || "Polymarket Perps tickers unavailable");
+  }
+  return parsePolymarketPerps(instRes.ok ? instRes.data : [], tickRes.data, fetchedAt);
+}
+
+async function getPolymarketPerpsData(env = {}) {
+  const ttlMs = Math.max(5, Number(env.SNAPSHOT_TTL_SECONDS || 25)) * 1000;
+  const now = Date.now();
+  if (polymarketPerpsCache.data && now - polymarketPerpsCache.at < ttlMs) {
+    return polymarketPerpsCache.data;
+  }
+  if (snapshotCache.data?.polymarketPerps && now - snapshotCache.at < ttlMs) {
+    polymarketPerpsCache = { at: snapshotCache.at, promise: null, data: snapshotCache.data.polymarketPerps };
+    return snapshotCache.data.polymarketPerps;
+  }
+  if (!polymarketPerpsCache.promise) {
+    polymarketPerpsCache.promise = loadPolymarketPerps(env)
+      .then((data) => {
+        polymarketPerpsCache = { at: Date.now(), promise: null, data };
+        return data;
+      })
+      .catch((error) => {
+        polymarketPerpsCache.promise = null;
+        throw error;
+      });
+  }
+  return polymarketPerpsCache.promise;
 }
 
 export async function loadSnapshot(env = {}) {
@@ -1035,7 +1244,9 @@ export async function loadSnapshot(env = {}) {
     asterInfoRes,
     bitgetTickRes,
     bitgetContRes,
-    gateRes
+    gateRes,
+    pmInstRes,
+    pmTickRes
   ] = await Promise.all([
     timedFetch("hl_meta", () =>
       fetchJson(UPSTREAMS.hyperliquid, {
@@ -1059,7 +1270,9 @@ export async function loadSnapshot(env = {}) {
     timedFetch("aster_info", () => fetchJson(UPSTREAMS.asterInfo, { timeoutMs })),
     timedFetch("bitget_tickers", () => fetchJson(UPSTREAMS.bitgetTickers, { timeoutMs })),
     timedFetch("bitget_contracts", () => fetchJson(UPSTREAMS.bitgetContracts, { timeoutMs })),
-    timedFetch("gate", () => fetchJson(UPSTREAMS.gateContracts, { timeoutMs: gateTimeoutMs }))
+    timedFetch("gate", () => fetchJson(UPSTREAMS.gateContracts, { timeoutMs: gateTimeoutMs })),
+    timedFetch("polymarket_instruments", () => fetchJson(UPSTREAMS.polymarketInstruments, { timeoutMs })),
+    timedFetch("polymarket_tickers", () => fetchJson(UPSTREAMS.polymarketTickers, { timeoutMs }))
   ]);
 
   // Hyperliquid metaAndAssetCtxs provides HL OI; do 1 fast retry on transient timeout/error.
@@ -1083,7 +1296,8 @@ export async function loadSnapshot(env = {}) {
     dydx: 0,
     aster: 0,
     bitget: 0,
-    gate: 0
+    gate: 0,
+    polymarket_perps: 0
   };
 
   // 1. Hyperliquid metaAndAssetCtxs: OI, markPx, 24h volume, and live 1h funding
@@ -1287,6 +1501,33 @@ export async function loadSnapshot(env = {}) {
     }
   }
 
+  // 8. Polymarket Perps (1h funding; all 89 markets stored, crypto tickers mapped into cross-venue arb)
+  let polymarketPerps = null;
+  if (pmTickRes.ok && Array.isArray(pmTickRes.data)) {
+    polymarketPerps = parsePolymarketPerps(
+      pmInstRes.ok && Array.isArray(pmInstRes.data) ? pmInstRes.data : [],
+      pmTickRes.data,
+      fetchedAt
+    );
+    polymarketPerpsCache = { at: Date.now(), promise: null, data: polymarketPerps };
+    for (const m of polymarketPerps.markets) {
+      if (m.category !== "crypto" || !m.normalizedSymbol) continue;
+      const sym = m.normalizedSymbol;
+      const coin = ensureCoin(coinsMap, sym);
+      if (!coin.markPrice && m.markPrice > 0) coin.markPrice = m.markPrice;
+      if (m.oiUsd > 0) recordVenueOi(coinsMap, sym, "polymarket_perps", m.oiUsd);
+      const hadBefore = Boolean(coin.ratesByVenue.polymarket_perps);
+      const ok = recordVenueRate(coinsMap, sym, "polymarket_perps", {
+        rate: m.fundingRate1h,
+        intervalHours: m.intervalHours,
+        nextFundingTime: m.nextFunding,
+        overwrite: true,
+        source: "polymarket_perps"
+      });
+      if (ok && !hadBefore) countsByVenue.polymarket_perps += 1;
+    }
+  }
+
   const activeVenues = Object.entries(countsByVenue)
     .filter(([, count]) => count > 0)
     .map(([id]) => id);
@@ -1328,7 +1569,9 @@ export async function loadSnapshot(env = {}) {
       dydxRes,
       asterPremRes,
       bitgetTickRes,
-      gateRes
+      gateRes,
+      pmInstRes,
+      pmTickRes
     ].map((r) => ({
       feed: r.label,
       ok: r.ok,
@@ -1353,7 +1596,8 @@ export async function loadSnapshot(env = {}) {
     },
     coins: coinsObj,
     opportunities,
-    dexOpportunities
+    dexOpportunities,
+    polymarketPerps
   };
 }
 
@@ -2733,6 +2977,307 @@ async function handleOpportunities(request, env, { pro = false } = {}) {
   });
 }
 
+async function handlePolymarketPerpsApi(request, env) {
+  let pm;
+  try {
+    pm = await getPolymarketPerpsData(env);
+  } catch (error) {
+    return errorResponse(
+      502,
+      "polymarket_perps_unavailable",
+      "Polymarket Perps API is temporarily unavailable. Try again shortly.",
+      { detail: String(error?.message || error) }
+    );
+  }
+
+  const sp = new URL(request.url).searchParams;
+  const category = String(sp.get("category") || "all").trim().toLowerCase();
+  const sort = String(sp.get("sort") || "apr").trim().toLowerCase();
+  const symbol = sp.get("symbol") || "";
+  const limit = intParam(sp.get("limit"), 100, 1, 200);
+  const markets = filterPolymarketPerps(pm.markets, { category, sort, symbol, limit });
+
+  return jsonResponse(
+    {
+      ok: true,
+      venue: pm.venue,
+      venueLabel: pm.venueLabel,
+      isDex: true,
+      fundingInterval: pm.fundingInterval,
+      fetchedAt: pm.fetchedAt,
+      totalMarkets: pm.totalMarkets,
+      count: markets.length,
+      category,
+      sort,
+      stats: pm.stats,
+      markets
+    },
+    200,
+    { "cache-control": "public, max-age=20" }
+  );
+}
+
+function formatSeoPrice(p) {
+  const v = Number(p || 0);
+  if (!v) return "—";
+  if (v >= 1000) return `$${v.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+  if (v >= 1) return `$${v.toFixed(2)}`;
+  return `$${v.toFixed(5)}`;
+}
+
+function formatCategoryBadge(cat) {
+  const c = String(cat || "other").toLowerCase();
+  if (c === "pre_ipo") return { label: "PRE-IPO", cls: "cat-preipo" };
+  if (c === "commodity") return { label: "GPU / COMM", cls: "cat-comm" };
+  if (c === "equity") return { label: "EQUITY", cls: "cat-eq" };
+  if (c === "index") return { label: "INDEX", cls: "cat-idx" };
+  if (c === "crypto") return { label: "CRYPTO", cls: "cat-crypto" };
+  return { label: c.toUpperCase(), cls: "cat-other" };
+}
+
+export function renderPolymarketPerpsSeoHtml(pmData) {
+  const markets = Array.isArray(pmData?.markets) ? pmData.markets : [];
+  const stats = pmData?.stats || {};
+  const fetchedAt = pmData?.fetchedAt || new Date().toISOString();
+  const topByApr = filterPolymarketPerps(markets, { sort: "apr", limit: 25 });
+  const topByOi = filterPolymarketPerps(markets, { sort: "oi", limit: 25 });
+
+  const renderRows = (rows) => {
+    if (!rows.length) {
+      return `<tr><td colspan="7" class="empty">Live Polymarket Perps feed is refreshing — reload in a moment or query <a href="/api/polymarket-perps">/api/polymarket-perps</a>.</td></tr>`;
+    }
+    return rows
+      .map((m) => {
+        const badge = formatCategoryBadge(m.category);
+        const aprCls = m.fundingAprPct > 0 ? "pos" : m.fundingAprPct < 0 ? "neg" : "flat";
+        const rate1hPct = (Number(m.fundingRate1h || 0) * 100).toFixed(4);
+        return (
+          `<tr>` +
+          `<td><strong>${escapeHtml(m.symbol)}</strong>${m.maxLeverage ? ` <span class="lev">${escapeHtml(m.maxLeverage)}x</span>` : ""}</td>` +
+          `<td><span class="cat ${badge.cls}">${escapeHtml(badge.label)}</span></td>` +
+          `<td class="num">${escapeHtml(formatSeoPrice(m.markPrice))}</td>` +
+          `<td class="num">${escapeHtml(formatUsd(m.oiUsd))}</td>` +
+          `<td class="num"><span class="pos">${escapeHtml(m.longCount)}</span> / <span class="neg">${escapeHtml(m.shortCount)}</span></td>` +
+          `<td class="num ${aprCls}">${escapeHtml(rate1hPct)}%</td>` +
+          `<td class="num ${aprCls}"><strong>${escapeHtml(formatApr(m.fundingAprPct))}</strong></td>` +
+          `</tr>`
+        );
+      })
+      .join("");
+  };
+
+  const canonical = `${BASE_URL}/polymarket-perps-funding`;
+  const totalCount = stats.totalMarkets || markets.length || 89;
+  const jsonLd = JSON.stringify({
+    "@context": "https://schema.org",
+    "@type": "WebApplication",
+    name: "FundingRadar — Live Polymarket Perps Funding Rates & Arbitrage Scanner",
+    url: canonical,
+    applicationCategory: "FinanceApplication",
+    operatingSystem: "Any",
+    isAccessibleForFree: true,
+    description: `Live 1-hour funding rates, annualized APR spreads, open interest, and long/short trader positioning across all ${totalCount} Polymarket Perps contracts (Pre-IPO AI, H100/B200 GPU compute, Equities, Commodities, Indices, and Crypto).`,
+    offers: { "@type": "Offer", price: "0", priceCurrency: "USD" }
+  });
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Polymarket Perps Funding Rates Live (${totalCount} Markets: Pre-IPO, GPU, Equities, Crypto) — FundingRadar</title>
+  <meta name="description" content="Real-time Polymarket Perps 1-hour funding rates, annualized APR %, open interest USD, and long/short positioning across ${totalCount} perpetual contracts including OPENAI-USD, H100-USD, NVDA-USD, BTC-USD, and cross-venue perp funding arbitrage.">
+  <link rel="canonical" href="${canonical}">
+  <meta name="theme-color" content="#07090b">
+  <meta property="og:title" content="Live Polymarket Perps Funding Rates (${totalCount} Markets) — FundingRadar">
+  <meta property="og:description" content="Track 1h funding APR, open interest, and L/S trader counts across Polymarket Perps Pre-IPO AI, GPU compute, equities, commodities, and crypto — plus cross-venue spreads vs Hyperliquid, Binance, Bybit, Lighter, and dYdX.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="${canonical}">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <script type="application/ld+json">${jsonLd}</script>
+  <style>
+    :root{--bg:#07090b;--panel:#0d1014;--panel2:#12171e;--line:#1f2732;--text:#edeae0;--muted:#8d97a6;--emerald:#34d399;--amber:#f59e0b;--rose:#fb7185;--cyan:#38bdf8;--mono:"SFMono-Regular",ui-monospace,Menlo,Consolas,monospace;--sans:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif}
+    *{box-sizing:border-box}
+    body{margin:0;background:radial-gradient(980px 460px at 8% -8%,rgba(52,211,153,.09),transparent 60%),radial-gradient(820px 440px at 94% -4%,rgba(245,158,11,.07),transparent 58%),var(--bg);color:var(--text);font-family:var(--sans);line-height:1.5}
+    a{color:inherit}
+    .wrap{max-width:1240px;margin:0 auto;padding:20px 20px 56px}
+    .topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-bottom:16px;border-bottom:1px solid var(--line);margin-bottom:24px}
+    .brand{display:flex;align-items:center;gap:10px;text-decoration:none;font-family:var(--mono);font-size:12px;letter-spacing:.18em;font-weight:700}
+    .mark{width:28px;height:28px;border-radius:7px;background:var(--emerald);color:#06120e;display:grid;place-content:center;font-weight:800}
+    .nav{display:flex;gap:16px;flex-wrap:wrap;font-family:var(--mono);font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted)}
+    .nav a{text-decoration:none}.nav a:hover{color:var(--emerald)}
+    .eyebrow{display:inline-flex;align-items:center;gap:8px;padding:5px 11px;border-radius:999px;border:1px solid rgba(52,211,153,.3);background:rgba(52,211,153,.08);color:var(--emerald);font-family:var(--mono);font-size:11px;letter-spacing:.08em;text-transform:uppercase}
+    h1{margin:14px 0 10px;font-size:clamp(26px,4vw,40px);line-height:1.12;letter-spacing:-.02em}
+    .lede{max-width:860px;color:var(--muted);font-size:15px;margin:0 0 18px}
+    .cta-row{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0 22px}
+    .btn{display:inline-flex;align-items:center;gap:8px;padding:10px 15px;border-radius:9px;border:1px solid var(--line);background:var(--panel2);color:var(--text);text-decoration:none;font-size:13px;font-weight:600}
+    .btn:hover{border-color:var(--emerald);color:var(--emerald)}
+    .btn.primary{background:var(--emerald);border-color:var(--emerald);color:#06120e}
+    .btn.primary:hover{background:#5eead4;color:#06120e}
+    .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:22px}
+    .kpi{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+    .kpi-k{font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+    .kpi-v{font-family:var(--mono);font-size:22px;font-weight:700;margin-top:4px}
+    .kpi-s{font-size:12px;color:var(--muted);margin-top:2px}
+    .panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden;margin-bottom:24px}
+    .panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px 18px;border-bottom:1px solid var(--line);background:var(--panel2)}
+    .panel-head h2{margin:0;font-size:16px}
+    .meta{font-family:var(--mono);font-size:11px;color:var(--muted)}
+    .table-wrap{overflow-x:auto}
+    table{width:100%;border-collapse:collapse;font-size:13px}
+    th,td{padding:10px 14px;border-bottom:1px solid rgba(255,255,255,.06);text-align:left;white-space:nowrap}
+    th{font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);background:rgba(255,255,255,.02)}
+    td.num,th.num{text-align:right;font-family:var(--mono)}
+    tr:hover td{background:rgba(255,255,255,.025)}
+    .pos{color:var(--emerald)}.neg{color:var(--rose)}.flat{color:var(--muted)}
+    .lev{display:inline-block;padding:1px 6px;border-radius:5px;background:rgba(255,255,255,.07);color:var(--muted);font-family:var(--mono);font-size:10px;margin-left:4px}
+    .cat{display:inline-block;padding:2px 7px;border-radius:6px;font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:.06em}
+    .cat-preipo{background:rgba(245,158,11,.15);color:#fbbf24;border:1px solid rgba(245,158,11,.35)}
+    .cat-comm{background:rgba(56,189,248,.14);color:#38bdf8;border:1px solid rgba(56,189,248,.35)}
+    .cat-eq{background:rgba(167,139,250,.15);color:#c4b5fd;border:1px solid rgba(167,139,250,.35)}
+    .cat-idx{background:rgba(148,163,184,.16);color:#cbd5e1;border:1px solid rgba(148,163,184,.35)}
+    .cat-crypto{background:rgba(52,211,153,.14);color:#34d399;border:1px solid rgba(52,211,153,.35)}
+    .cat-other{background:rgba(255,255,255,.08);color:var(--muted)}
+    .cli-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin-top:20px}
+    .cli-card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+    .cli-card h3{margin:0 0 8px;font-size:14px}
+    pre{margin:0;padding:10px 12px;border-radius:8px;background:#07090b;border:1px solid var(--line);font-family:var(--mono);font-size:12px;color:var(--emerald);overflow-x:auto}
+    .empty{text-align:center;color:var(--muted);padding:24px}
+    footer{margin-top:28px;padding-top:16px;border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <a class="brand" href="/"><span class="mark">F</span><span>FUNDINGRADAR</span></a>
+      <nav class="nav" aria-label="Primary">
+        <a href="/">8-Venue Arb Dashboard</a>
+        <a href="/api/polymarket-perps">JSON API</a>
+        <a href="/mcp">Free MCP</a>
+        <a href="/llms.txt">LLMs.txt</a>
+      </nav>
+    </header>
+
+    <section>
+      <div class="eyebrow">8th Live Venue · 1-Hour Funding Interval · Zero Auth</div>
+      <h1>Polymarket Perps Funding Rates &amp; Open Interest</h1>
+      <p class="lede">
+        Live server-rendered funding rate monitor across all <strong>${escapeHtml(totalCount)} Polymarket Perps</strong> perpetual contracts — spanning <strong>Pre-IPO AI</strong> (OPENAI, DATABRICKS, STRIPE), <strong>GPU Compute &amp; Commodities</strong> (H100, H200, B200, B300, GOLD), <strong>Equities &amp; Indices</strong> (NVDA, AAPL, SP500, NAS100), and <strong>Crypto</strong> (BTC, ETH, SOL, HYPE, XRP, DOGE) integrated directly into FundingRadar's cross-venue arbitrage comparator.
+      </p>
+      <div class="cta-row">
+        <a class="btn primary" href="https://route.monis.dpdns.org/?mode=bridge&amp;fromChain=base&amp;toChain=polygon&amp;tokenIn=USDC&amp;amount=500&amp;src=polymarket_perps_seo" target="_blank" rel="noopener">⚡ Rebalance Collateral via AgentRoute</a>
+        <a class="btn" href="https://sharp.monis.dpdns.org/?src=polymarket_perps_seo" target="_blank" rel="noopener">⚡ Trade Polymarket CLOB V2 on Sharp</a>
+        <a class="btn" href="/">Open 8-Venue Arb Matrix &rarr;</a>
+        <a class="btn" href="/api/polymarket-perps" target="_blank" rel="noopener">Raw JSON (${escapeHtml(totalCount)} Markets)</a>
+      </div>
+    </section>
+
+    <section class="kpis" aria-label="Polymarket Perps Summary">
+      <div class="kpi">
+        <div class="kpi-k">Live Contracts</div>
+        <div class="kpi-v">${escapeHtml(totalCount)}</div>
+        <div class="kpi-s">Pre-IPO ${escapeHtml(stats.categories?.pre_ipo || 0)} · GPU/Comm ${escapeHtml(stats.categories?.commodity || 0)} · Equity ${escapeHtml(stats.categories?.equity || 0)} · Crypto ${escapeHtml(stats.categories?.crypto || 0)}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-k">Total Open Interest</div>
+        <div class="kpi-v">${escapeHtml(formatUsd(stats.totalOiUsd || 0))}</div>
+        <div class="kpi-s">Leader: ${escapeHtml(stats.topOiSymbol || "BTC-USD")} (${escapeHtml(formatUsd(stats.topOiUsd || 0))})</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-k">Peak Positive APR</div>
+        <div class="kpi-v pos">${escapeHtml(formatApr(stats.topPositiveAprPct || 0))}</div>
+        <div class="kpi-s">${escapeHtml(stats.topPositiveAprSymbol || "—")} (longs pay shorts)</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-k">Peak Negative APR</div>
+        <div class="kpi-v neg">${escapeHtml(formatApr(stats.topNegativeAprPct || 0))}</div>
+        <div class="kpi-s">${escapeHtml(stats.topNegativeAprSymbol || "—")} (shorts pay longs)</div>
+      </div>
+    </section>
+
+    <section class="panel" id="top-apr">
+      <div class="panel-head">
+        <h2>Top 25 Polymarket Perps by Absolute Funding APR (|APR|)</h2>
+        <span class="meta">1h rate × 24 × 365 × 100 · Updated ${escapeHtml(fetchedAt)}</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Contract</th>
+              <th>Category</th>
+              <th class="num">Mark Price</th>
+              <th class="num">Open Interest</th>
+              <th class="num">Long / Short Traders</th>
+              <th class="num">1h Funding</th>
+              <th class="num">Annualized APR</th>
+            </tr>
+          </thead>
+          <tbody>${renderRows(topByApr)}</tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" id="top-oi">
+      <div class="panel-head">
+        <h2>Top 25 Polymarket Perps by Open Interest (USD)</h2>
+        <span class="meta">Sorted by live OI USD · Cross-venue crypto pairs feed /api/opportunities</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Contract</th>
+              <th>Category</th>
+              <th class="num">Mark Price</th>
+              <th class="num">Open Interest</th>
+              <th class="num">Long / Short Traders</th>
+              <th class="num">1h Funding</th>
+              <th class="num">Annualized APR</th>
+            </tr>
+          </thead>
+          <tbody>${renderRows(topByOi)}</tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="cli-grid" aria-label="Developer CLI & MCP Snippets">
+      <div class="cli-card">
+        <h3>59-Chain Collateral Rebalance CLI</h3>
+        <pre>npx @moni73/swap-widget bridge --from base --to polygon --token USDC --amount 500</pre>
+      </div>
+      <div class="cli-card">
+        <h3>Polymarket CLOB V2 &amp; Whale CLI</h3>
+        <pre>npx @moni73/sharp-poly-cli markets --limit 10</pre>
+      </div>
+      <div class="cli-card">
+        <h3>Free MCP Tool (Zero Auth)</h3>
+        <pre>POST https://funding.monis.dpdns.org/mcp → get_polymarket_perps_funding</pre>
+      </div>
+    </section>
+
+    <footer>
+      <span>Public read-only Polymarket Perps funding analytics via FundingRadar. Non-custodial, zero KYC, not financial advice.</span>
+      <span><a href="/">Dashboard</a> · <a href="/api/polymarket-perps">/api/polymarket-perps</a> · <a href="/sitemap.xml">Sitemap</a></span>
+    </footer>
+  </div>
+</body>
+</html>`;
+}
+
+async function handlePolymarketPerpsSeo(request, env) {
+  let pm = null;
+  try {
+    pm = await getPolymarketPerpsData(env);
+  } catch {
+    pm = { fetchedAt: new Date().toISOString(), stats: { totalMarkets: 0, categories: {} }, markets: [] };
+  }
+  return new Response(renderPolymarketPerpsSeoHtml(pm), {
+    status: 200,
+    headers: HTML_HEADERS
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* x402 v2+v1 Pay-Per-Call Micro-Payment Endpoint & Discovery         */
 /* ------------------------------------------------------------------ */
@@ -3354,7 +3899,7 @@ const MCP_TOOLS = [
   {
     name: "get_top_funding_arbs",
     description:
-      "FREE: Returns the top cross-venue perp funding rate arbitrage spreads (up to 12) across Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io with annualized gross/net APR and Hyperliquid open interest.",
+      "FREE: Returns the top cross-venue perp funding rate arbitrage spreads (up to 12) across Hyperliquid, Polymarket Perps, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io with annualized gross/net APR and Hyperliquid open interest.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -3374,7 +3919,7 @@ const MCP_TOOLS = [
         },
         dexOnly: {
           type: "boolean",
-          description: "If true, compute pure DEX-to-DEX spreads across Hyperliquid, Lighter, dYdX v4, and Aster DEX only."
+          description: "If true, compute pure DEX-to-DEX spreads across Hyperliquid, Polymarket Perps, Lighter, dYdX v4, and Aster DEX only."
         },
         limit: {
           type: "integer",
@@ -3429,6 +3974,42 @@ const MCP_TOOLS = [
         dexOnly: { type: "boolean", description: "Restrict legs strictly to DEX venues." },
         symbol: { type: "string", description: "Optional symbol filter." },
         limit: { type: "integer", minimum: 1, maximum: 100, description: "Max rows (1–100, default 50)." }
+      }
+    }
+  },
+  {
+    name: "get_polymarket_perps_funding",
+    description:
+      "FREE: Returns live 1-hour funding rates, annualized APR %, open interest USD, and long/short trader counts across all 89 Polymarket Perps markets (Pre-IPO AI like OPENAI/DATABRICKS, H100/B200 GPU compute, Equities, Commodities, Indices, and Crypto).",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        category: {
+          type: "string",
+          enum: ["all", "pre_ipo", "commodity", "equity", "index", "crypto", "gpu"],
+          description: "Optional market category filter (default all)."
+        },
+        sort: {
+          type: "string",
+          enum: ["apr", "oi", "rate"],
+          description: "Sort order: apr (by |fundingAprPct|, default), oi (by oiUsd), or rate (signed fundingAprPct)."
+        },
+        symbol: {
+          type: "string",
+          description: "Optional symbol substring filter (e.g. OPENAI, H100, BTC, NVDA)."
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Maximum markets to return (1–100, default 25)."
+        }
       }
     }
   }
@@ -3502,7 +4083,7 @@ async function mcpHandle(message, request, env) {
       capabilities: { tools: { listChanged: false } },
       serverInfo: { name: SERVICE, version: VERSION },
       instructions:
-        "FundingRadar exposes live cross-venue perp funding rate arbitrage spreads across Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io. Use get_top_funding_arbs and get_symbol_funding_rates for free, or get_pro_funding_arbs with a FundingRadar Pro key."
+        "FundingRadar exposes live cross-venue perp funding rate arbitrage spreads across Hyperliquid, Polymarket Perps, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io. Use get_top_funding_arbs, get_symbol_funding_rates, and get_polymarket_perps_funding for free, or get_pro_funding_arbs with a FundingRadar Pro key."
     });
   }
   if (method === "ping") return mcpOk(id, {});
@@ -3514,9 +4095,42 @@ async function mcpHandle(message, request, env) {
     if (
       name !== "get_top_funding_arbs" &&
       name !== "get_symbol_funding_rates" &&
-      name !== "get_pro_funding_arbs"
+      name !== "get_pro_funding_arbs" &&
+      name !== "get_polymarket_perps_funding"
     ) {
       return mcpErr(id, -32602, `Unknown tool: ${String(name)}`);
+    }
+
+    if (name === "get_polymarket_perps_funding") {
+      let pm;
+      try {
+        pm = await getPolymarketPerpsData(env);
+      } catch {
+        return mcpErr(id, -32603, "Polymarket Perps funding data is temporarily unavailable.");
+      }
+      const category = String(args.category || "all").trim().toLowerCase();
+      const sort = String(args.sort || "apr").trim().toLowerCase();
+      const symbol = args.symbol ? String(args.symbol) : "";
+      const limit = intParam(args.limit, 25, 1, 100);
+      const markets = filterPolymarketPerps(pm.markets, { category, sort, symbol, limit });
+      return mcpOk(
+        id,
+        mcpToolResult({
+          ok: true,
+          tier: "free",
+          venue: pm.venue,
+          venueLabel: pm.venueLabel,
+          isDex: true,
+          fundingInterval: pm.fundingInterval,
+          fetchedAt: pm.fetchedAt,
+          totalMarkets: pm.totalMarkets,
+          count: markets.length,
+          category,
+          sort,
+          stats: pm.stats,
+          markets
+        })
+      );
     }
 
     let snapshot;
@@ -3710,7 +4324,7 @@ const OPENAPI = {
     title: "FundingRadar API",
     version: VERSION,
     description:
-      "Cross-venue perpetual futures funding rate & basis arbitrage radar across Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io. Zero KYC, self-serve Base/Solana USDC Pro passes ($9/7d, $25/30d), real-time Discord/Telegram alerts, and free MCP server.",
+      "Cross-venue perpetual futures funding rate & basis arbitrage radar across Hyperliquid, Polymarket Perps, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io. Zero KYC, self-serve Base/Solana USDC Pro passes ($9/7d, $25/30d), real-time Discord/Telegram alerts, and free MCP server.",
     contact: { name: "FundingRadar", email: "tonicaeleana20071994@outlook.com", url: BASE_URL }
   },
   servers: [{ url: BASE_URL }],
@@ -3727,6 +4341,17 @@ const OPENAPI = {
           { name: "dexOnly", in: "query", schema: { type: "boolean", default: false } },
           { name: "symbol", in: "query", schema: { type: "string" } },
           { name: "limit", in: "query", schema: { type: "integer", maximum: 12 } }
+        ]
+      }
+    },
+    "/api/polymarket-perps": {
+      get: {
+        summary: "All 89 Polymarket Perps instruments joined with live 1h funding rates, APR %, OI USD, and L/S trader counts",
+        parameters: [
+          { name: "category", in: "query", schema: { type: "string", enum: ["all", "pre_ipo", "commodity", "equity", "index", "crypto", "gpu"], default: "all" } },
+          { name: "sort", in: "query", schema: { type: "string", enum: ["apr", "oi", "rate"], default: "apr" } },
+          { name: "symbol", in: "query", schema: { type: "string" } },
+          { name: "limit", in: "query", schema: { type: "integer", maximum: 200, default: 100 } }
         ]
       }
     },
@@ -3814,7 +4439,7 @@ const OPENAPI = {
       }
     },
     "/mcp": {
-      post: { summary: "Streamable HTTP MCP 2025-03-26 JSON-RPC endpoint (3 tools)" }
+      post: { summary: "Streamable HTTP MCP 2025-03-26 JSON-RPC endpoint (4 tools including get_polymarket_perps_funding)" }
     }
   },
   components: {
@@ -3829,13 +4454,15 @@ const LLMS_TXT = `# FundingRadar (${BASE_URL})
 Cross-venue perpetual futures funding rate & basis arbitrage radar, real-time Discord/Telegram push alerts, and free MCP server.
 
 ## Live Venues (Zero API Key, Public Read-Only)
-- DEX: Hyperliquid (1h), Lighter (8h normalized), dYdX v4 (1h), Aster DEX (exact interval)
+- DEX: Hyperliquid (1h), Polymarket Perps (1h, 89 markets incl. Pre-IPO AI / GPU / Equities / Crypto), Lighter (8h normalized), dYdX v4 (1h), Aster DEX (exact interval)
 - CEX: Binance (4h/8h via HL/Lighter oracles), Bybit (4h/8h via HL/Lighter oracles), Bitget (exact interval), Gate.io (exact interval)
 
 ## Endpoints
 - GET ${BASE_URL}/ — Live dark quant dashboard
+- GET ${BASE_URL}/polymarket-perps-funding — Live server-rendered Polymarket Perps funding rates & OI page (89 markets)
 - GET ${BASE_URL}/api/health — Service health, venues, storage, alerts config
 - GET ${BASE_URL}/api/opportunities — Free top-12 spreads (supports minOiUsd, minApr, dexOnly, symbol)
+- GET ${BASE_URL}/api/polymarket-perps — All 89 Polymarket Perps markets with 1h funding rate, APR %, OI USD, L/S counts (supports category, sort, symbol, limit)
 - GET ${BASE_URL}/api/pro/opportunities — Pro top-100 spreads + full ratesByVenue + ?format=csv (Bearer funding_...)
 - POST ${BASE_URL}/api/checkout — Step 1: Create stateless HMAC-signed checkout intent with exact 6-decimal USDC amount ($9/7d pass7, $25/30d pro30; optional payerAddress; 30-min TTL; 0 KV writes)
 - POST ${BASE_URL}/api/activate — Step 2: Verify exact on-chain Base/Solana USDC transfer matching { checkoutToken, txHash } and mint stateless Pro key (strict single-use replay protection; zero KYC)
@@ -3847,6 +4474,7 @@ Cross-venue perpetual futures funding rate & basis arbitrage radar, real-time Di
 1. get_top_funding_arbs (FREE) — Top 12 spreads with gross/net APR and Hyperliquid OI
 2. get_symbol_funding_rates (FREE) — Per-venue live funding APR matrix for any symbol
 3. get_pro_funding_arbs (PRO) — Top 100 spreads with full venue matrix & custom filters
+4. get_polymarket_perps_funding (FREE) — All 89 Polymarket Perps markets (Pre-IPO AI, GPU compute, Equities, Crypto) with 1h rate, APR %, OI USD, L/S counts
 
 ## USDC Payment Addresses (Zero KYC)
 - Base USDC (${USDC_BASE}): ${PAY_BASE}
@@ -3862,6 +4490,7 @@ Sitemap: ${BASE_URL}/sitemap.xml
 const SITEMAP_XML = `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url><loc>${BASE_URL}/</loc><changefreq>hourly</changefreq><priority>1.0</priority></url>
+  <url><loc>${BASE_URL}/polymarket-perps-funding</loc><changefreq>hourly</changefreq><priority>0.9</priority></url>
   <url><loc>${BASE_URL}/openapi.json</loc><changefreq>weekly</changefreq><priority>0.6</priority></url>
   <url><loc>${BASE_URL}/llms.txt</loc><changefreq>weekly</changefreq><priority>0.7</priority></url>
   <url><loc>${BASE_URL}/server.json</loc><changefreq>weekly</changefreq><priority>0.6</priority></url>
@@ -3906,6 +4535,13 @@ export async function fetch(request, env = {}, ctx = {}) {
       return new Response(PAGE_HTML, { status: 200, headers: HTML_HEADERS });
     }
 
+    if (path === "/polymarket-perps-funding") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET for the Polymarket Perps funding page.");
+      }
+      return handlePolymarketPerpsSeo(request, env);
+    }
+
     if (path === "/api" || path === "/api/") {
       return jsonResponse({
         ok: true,
@@ -3914,6 +4550,8 @@ export async function fetch(request, env = {}, ctx = {}) {
         endpoints: {
           health: "/api/health",
           freeOpportunities: "/api/opportunities",
+          polymarketPerps: "/api/polymarket-perps",
+          polymarketPerpsPage: "/polymarket-perps-funding",
           proOpportunities: "/api/pro/opportunities",
           proAlerts: "/api/pro/alerts",
           proAlertsTest: "POST /api/pro/alerts/test",
@@ -3969,6 +4607,13 @@ export async function fetch(request, env = {}, ctx = {}) {
         return errorResponse(405, "method_not_allowed", "Use GET for opportunities.");
       }
       return handleOpportunities(request, env, { pro: false });
+    }
+
+    if (path === "/api/polymarket-perps") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET for Polymarket Perps funding.");
+      }
+      return handlePolymarketPerpsApi(request, env);
     }
 
     if (path === "/api/pro/opportunities") {
@@ -4057,6 +4702,7 @@ export async function fetch(request, env = {}, ctx = {}) {
         protocolVersion: "2025-03-26",
         endpoint: "https://funding.monis.dpdns.org/mcp",
         auth: "none",
+        tools: MCP_TOOLS.map((t) => ({ name: t.name, description: t.description })),
         registry: "https://registry.modelcontextprotocol.io/v0.1/servers/org.dpdns.monis%2Ffunding-radar/versions/latest",
         glama: "https://glama.ai/mcp/connectors/io.github.adityawirawan002/funding-radar",
         executionRail: "https://route.monis.dpdns.org"
@@ -4075,7 +4721,7 @@ export async function fetch(request, env = {}, ctx = {}) {
       return jsonResponse({
         protocolVersion: "0.3.0",
         name: "FundingRadar",
-        description: "7-venue cross-exchange perpetual funding-rate arbitrage and delta-neutral carry scanner with keyless Streamable HTTP MCP and x402 USDC access.",
+        description: "8-venue cross-exchange perpetual funding-rate arbitrage and delta-neutral carry scanner (including Polymarket Perps 89 markets) with keyless Streamable HTTP MCP and x402 USDC access.",
         url: "https://funding.monis.dpdns.org",
         version: "1.0.1",
         provider: { organization: "Moni", url: "https://monis.dpdns.org" },
@@ -4085,7 +4731,8 @@ export async function fetch(request, env = {}, ctx = {}) {
         defaultOutputModes: ["application/json"],
         endpoints: { mcp: "https://funding.monis.dpdns.org/mcp", x402: "https://funding.monis.dpdns.org/.well-known/x402" },
         skills: [
-          { id: "funding-carry", name: "Perp Funding Arbitrage Scanner", description: "Compare annualized funding rates across Hyperliquid, Binance, Bybit, OKX, dYdX, Bitget, and Gate." }
+          { id: "funding-carry", name: "Perp Funding Arbitrage Scanner", description: "Compare annualized funding rates across Hyperliquid, Polymarket Perps, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io." },
+          { id: "polymarket-perps", name: "Polymarket Perps Funding Monitor", description: "Live 1h funding rates, APR %, OI USD, and L/S trader counts across 89 Polymarket Perps contracts (Pre-IPO AI, GPU compute, Equities, Commodities, Crypto)." }
         ]
       }, 200, { "cache-control": "public, max-age=300" });
     }

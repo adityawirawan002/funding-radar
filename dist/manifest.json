@@ -1,12 +1,12 @@
 {
   "name": "funding-radar",
   "version": "1.0.0",
-  "builtAt": "2026-12-25T17:46:49.283Z",
-  "bytes": 220716,
-  "kib": 215.5,
-  "sha256": "c733ba4f5e5bfd2f89a241baccf835af2db37fbb77af90f9fee5087c644e80de",
+  "builtAt": "2026-12-25T20:20:26.658Z",
+  "bytes": 263650,
+  "kib": 257.5,
+  "sha256": "2c184f09df1daa46cf6f22fec2c5d4364b5bc321de3bf533a8a13a14b33ce53d",
   "exportsFetch": true,
   "exportsScheduled": true,
   "zeroRuntimeDependencies": true,
-  "pageHtmlBytes": 79288
+  "pageHtmlBytes": 89942
 }

@@ -10,6 +10,8 @@ import worker, {
   scoreArbitrage,
   buildOpportunities,
   filterOpportunities,
+  parsePolymarketPerps,
+  filterPolymarketPerps,
   loadSnapshot,
   signKey,
   verifyKey,
@@ -144,6 +146,20 @@ function mockUpstreamFetch(overrides = {}) {
   const gateContracts = [
     { name: "BTC_USDT", funding_rate: "0.00006", funding_interval: 28800, mark_price: "50000", position_size: 100, quanto_multiplier: "1", in_delisting: false }
   ];
+  const pmInstruments = [
+    { instrument_id: 1, category: "crypto", symbol: "BTC-USD", display_symbol: "BTC-USD", base_asset: "BTC", funding_interval: "1h", max_leverage: 50 },
+    { instrument_id: 2, category: "crypto", symbol: "KPEPE-USD", display_symbol: "1000PEPE-USD", base_asset: "KPEPE", funding_interval: "1h", max_leverage: 20 },
+    { instrument_id: 3, category: "pre_ipo", symbol: "OPENAI-USD", display_symbol: "OPENAI-USD", base_asset: "OPENAI", funding_interval: "1h", max_leverage: 10 },
+    { instrument_id: 4, category: "commodity", symbol: "H100-USD", display_symbol: "H100-USD", base_asset: "H100", funding_interval: "1h", max_leverage: 10 },
+    { instrument_id: 5, category: "equity", symbol: "NVDA-USD", display_symbol: "NVDA-USD", base_asset: "NVDA", funding_interval: "1h", max_leverage: 20 }
+  ];
+  const pmTickers = [
+    { instrument_id: 1, symbol: "BTC-USD", index_price: "50000", mark_price: "50010", last_price: "50005", open_interest: "160", long_count: 700, short_count: 250, funding_rate: "0.000065525", next_funding: 1800000000000 },
+    { instrument_id: 2, symbol: "KPEPE-USD", index_price: "0.02", mark_price: "0.02", last_price: "0.02", open_interest: "25000000", long_count: 85, short_count: 42, funding_rate: "0.00002", next_funding: 1800000000000 },
+    { instrument_id: 3, symbol: "OPENAI-USD", index_price: "1500", mark_price: "1501.6", last_price: "1501.6", open_interest: "375", long_count: 115, short_count: 89, funding_rate: "0.0002453", next_funding: 1800000000000 },
+    { instrument_id: 4, symbol: "H100-USD", index_price: "2.67", mark_price: "2.67", last_price: "2.67", open_interest: "17100", long_count: 31, short_count: 30, funding_rate: "-0.0003627", next_funding: 1800000000000 },
+    { instrument_id: 5, symbol: "NVDA-USD", index_price: "140", mark_price: "140", last_price: "140", open_interest: "15000", long_count: 500, short_count: 120, funding_rate: "0.0000084", next_funding: 1800000000000 }
+  ];
 
   const calls = [];
   const impl = async (url, init = {}) => {
@@ -165,6 +181,8 @@ function mockUpstreamFetch(overrides = {}) {
     if (u.includes("bitget.com/api/v2/mix/market/tickers")) return new Response(JSON.stringify(bitgetTickers), { status: 200 });
     if (u.includes("bitget.com/api/v2/mix/market/contracts")) return new Response(JSON.stringify(bitgetContracts), { status: 200 });
     if (u.includes("gateio.ws")) return new Response(JSON.stringify(gateContracts), { status: 200 });
+    if (u.includes("api.perpetuals.polymarket.com/v1/info/instruments")) return new Response(JSON.stringify(pmInstruments), { status: 200 });
+    if (u.includes("api.perpetuals.polymarket.com/v1/info/tickers")) return new Response(JSON.stringify(pmTickers), { status: 200 });
     if (u.includes("discord.com/api/webhooks")) return new Response("", { status: 204 });
     if (u.includes("api.telegram.org/bot")) return new Response(JSON.stringify({ ok: true }), { status: 200 });
     if (u.includes("base.publicnode.com") || u.includes("mainnet.base.org")) {
@@ -195,6 +213,11 @@ describe("FundingRadar — Math & Normalization", () => {
     assert.equal(normalizeSymbol("BTCUSDT", "bitget"), "BTC");
     assert.equal(normalizeSymbol("ETH_USDT", "gate"), "ETH");
     assert.equal(normalizeSymbol("1000FLOKI_USDT", "gate"), "FLOKI");
+    assert.equal(normalizeSymbol("BTC-USD", "polymarket_perps"), "BTC");
+    assert.equal(normalizeSymbol("HYPE-USD", "polymarket_perps"), "HYPE");
+    assert.equal(normalizeSymbol("FARTCOIN-USD", "polymarket_perps"), "FARTCOIN");
+    assert.equal(normalizeSymbol("KPEPE-USD", "polymarket_perps"), "PEPE");
+    assert.equal(normalizeSymbol("BTCUSDT", "polymarket_perps"), null);
     assert.equal(normalizeSymbol("BTC-260327", "dydx"), null);
   });
 
@@ -1085,7 +1108,12 @@ describe("FundingRadar — Alerts, SSRF Blocking, Scheduled Dedup & MCP", () => 
     const listRes = await (await mcpPost({ jsonrpc: "2.0", id: 2, method: "tools/list" })).json();
     assert.deepEqual(
       listRes.result.tools.map((t) => t.name),
-      ["get_top_funding_arbs", "get_symbol_funding_rates", "get_pro_funding_arbs"]
+      [
+        "get_top_funding_arbs",
+        "get_symbol_funding_rates",
+        "get_pro_funding_arbs",
+        "get_polymarket_perps_funding"
+      ]
     );
 
     const topCall = await (
@@ -1166,6 +1194,134 @@ describe("FundingRadar — Alerts, SSRF Blocking, Scheduled Dedup & MCP", () => 
       { fetchImpl: fakeFetch }
     );
     assert.equal(forwarded[0].id, 2);
+  });
+
+  it("serves Polymarket Perps 8th venue integration: normalization, /api/polymarket-perps, SEO page, sitemap, CSP, and MCP tool", async () => {
+    const { impl } = mockUpstreamFetch();
+    globalThis.fetch = impl;
+    const env = { SIGNING_SECRET: TEST_SECRET, FUNDING_KV: createMockKv() };
+
+    // 1. Unit check parsePolymarketPerps & filterPolymarketPerps
+    const parsed = parsePolymarketPerps(
+      [
+        { instrument_id: 1, category: "pre_ipo", symbol: "OPENAI-USD", base_asset: "OPENAI", funding_interval: "1h", max_leverage: 10 },
+        { instrument_id: 2, category: "commodity", symbol: "H100-USD", base_asset: "H100", funding_interval: "1h", max_leverage: 10 },
+        { instrument_id: 3, category: "crypto", symbol: "BTC-USD", base_asset: "BTC", funding_interval: "1h", max_leverage: 50 }
+      ],
+      [
+        { instrument_id: 1, symbol: "OPENAI-USD", mark_price: "1500", open_interest: "400", long_count: 100, short_count: 80, funding_rate: "0.0002453" },
+        { instrument_id: 2, symbol: "H100-USD", mark_price: "2.5", open_interest: "20000", long_count: 30, short_count: 25, funding_rate: "-0.0003627" },
+        { instrument_id: 3, symbol: "BTC-USD", mark_price: "50000", open_interest: "160", long_count: 700, short_count: 250, funding_rate: "0.000065525" }
+      ]
+    );
+    assert.equal(parsed.totalMarkets, 3);
+    assert.equal(parsed.isDex, true);
+    assert.equal(parsed.markets[0].symbol, "H100-USD");
+    assert.ok(Math.abs(parsed.markets[0].fundingAprPct - -317.73) < 0.1);
+    assert.equal(parsed.markets[1].symbol, "OPENAI-USD");
+    assert.ok(Math.abs(parsed.markets[1].fundingAprPct - 214.88) < 0.1);
+    assert.equal(parsed.markets[2].symbol, "BTC-USD");
+    assert.equal(parsed.markets[2].oiUsd, 8_000_000);
+    assert.equal(parsed.markets[2].normalizedSymbol, "BTC");
+    assert.equal(parsed.markets[0].normalizedSymbol, null);
+
+    const byOi = filterPolymarketPerps(parsed.markets, { sort: "oi" });
+    assert.equal(byOi[0].symbol, "BTC-USD");
+    const gpuOnly = filterPolymarketPerps(parsed.markets, { category: "gpu" });
+    assert.equal(gpuOnly.length, 1);
+    assert.equal(gpuOnly[0].symbol, "H100-USD");
+
+    // 2. Cross-venue snapshot includes polymarket_perps as DEX venue on BTC & PEPE (and NOT OPENAI)
+    const snap = await loadSnapshot(env);
+    assert.ok(snap.activeVenues.includes("polymarket_perps"));
+    assert.ok(snap.coins.BTC.ratesByVenue.polymarket_perps);
+    assert.equal(snap.coins.BTC.ratesByVenue.polymarket_perps.type, "dex");
+    assert.ok(snap.coins.PEPE.ratesByVenue.polymarket_perps);
+    assert.equal(snap.coins.OPENAI, undefined, "non-crypto pre_ipo should not pollute crypto cross-venue arb map");
+    const btcDexOpp = snap.dexOpportunities.find((o) => o.symbol === "BTC");
+    assert.ok(btcDexOpp, "BTC DEX opportunity should exist");
+    assert.equal(btcDexOpp.shortVenue, "polymarket_perps", "highest-APR BTC DEX short leg should be Polymarket Perps");
+
+    // 3. GET /api/polymarket-perps
+    const apiRes = await worker.fetch(
+      new Request("https://funding.monis.dpdns.org/api/polymarket-perps?sort=apr"),
+      env
+    );
+    assert.equal(apiRes.status, 200);
+    assert.equal(apiRes.headers.get("access-control-allow-origin"), "*");
+    const apiData = await apiRes.json();
+    assert.equal(apiData.ok, true);
+    assert.equal(apiData.venue, "polymarket_perps");
+    assert.equal(apiData.totalMarkets, 5);
+    assert.equal(apiData.markets[0].symbol, "H100-USD");
+    assert.ok(typeof apiData.markets[0].oiUsd === "number");
+    assert.ok(typeof apiData.markets[0].longCount === "number");
+    assert.ok(typeof apiData.markets[0].shortCount === "number");
+    assert.ok(typeof apiData.markets[0].fundingRate1h === "number");
+    assert.ok(typeof apiData.markets[0].fundingAprPct === "number");
+
+    const oiApiData = await (
+      await worker.fetch(
+        new Request("https://funding.monis.dpdns.org/api/polymarket-perps?sort=oi&category=pre_ipo"),
+        env
+      )
+    ).json();
+    assert.equal(oiApiData.count, 1);
+    assert.equal(oiApiData.markets[0].symbol, "OPENAI-USD");
+
+    // 4. GET /polymarket-perps-funding SSR SEO page + CSP allows Cloudflare Web Analytics
+    const seoRes = await worker.fetch(
+      new Request("https://funding.monis.dpdns.org/polymarket-perps-funding"),
+      env
+    );
+    assert.equal(seoRes.status, 200);
+    assert.match(seoRes.headers.get("content-type"), /text\/html/);
+    const csp = seoRes.headers.get("content-security-policy") || "";
+    assert.match(csp, /script-src[^;]*https:\/\/static\.cloudflareinsights\.com/);
+    assert.match(csp, /connect-src[^;]*https:\/\/cloudflareinsights\.com/);
+    const seoHtml = await seoRes.text();
+    assert.match(seoHtml, /<link rel="canonical" href="https:\/\/funding\.monis\.dpdns\.org\/polymarket-perps-funding">/);
+    assert.match(seoHtml, /"@type":"WebApplication"/);
+    assert.match(seoHtml, /OPENAI-USD/);
+    assert.match(seoHtml, /H100-USD/);
+    assert.match(seoHtml, /Rebalance Collateral via AgentRoute/);
+    assert.match(seoHtml, /Trade Polymarket CLOB V2 on Sharp/);
+    assert.match(seoHtml, /npx @moni73\/swap-widget/);
+    assert.match(seoHtml, /npx @moni73\/sharp-poly-cli/);
+
+    // 5. GET /robots.txt, /sitemap.xml, /.well-known/mcp.json
+    const robotsText = await (await worker.fetch(new Request("https://funding.monis.dpdns.org/robots.txt"), env)).text();
+    assert.match(robotsText, /Sitemap: https:\/\/funding\.monis\.dpdns\.org\/sitemap\.xml/);
+    const sitemapText = await (await worker.fetch(new Request("https://funding.monis.dpdns.org/sitemap.xml"), env)).text();
+    assert.match(sitemapText, /https:\/\/funding\.monis\.dpdns\.org\/<\/loc>/);
+    assert.match(sitemapText, /https:\/\/funding\.monis\.dpdns\.org\/polymarket-perps-funding<\/loc>/);
+    assert.match(sitemapText, /https:\/\/funding\.monis\.dpdns\.org\/llms\.txt<\/loc>/);
+    const mcpWellKnown = await (await worker.fetch(new Request("https://funding.monis.dpdns.org/.well-known/mcp.json"), env)).json();
+    assert.ok(mcpWellKnown.tools.some((t) => t.name === "get_polymarket_perps_funding"));
+
+    // 6. POST /mcp get_polymarket_perps_funding
+    const mcpRes = await (
+      await worker.fetch(
+        new Request("https://funding.monis.dpdns.org/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 77,
+            method: "tools/call",
+            params: {
+              name: "get_polymarket_perps_funding",
+              arguments: { category: "pre_ipo", sort: "apr", limit: 10 }
+            }
+          })
+        }),
+        env
+      )
+    ).json();
+    assert.equal(mcpRes.result.structuredContent.ok, true);
+    assert.equal(mcpRes.result.structuredContent.venue, "polymarket_perps");
+    assert.equal(mcpRes.result.structuredContent.count, 1);
+    assert.equal(mcpRes.result.structuredContent.markets[0].symbol, "OPENAI-USD");
   });
 });
 
@@ -1563,6 +1719,14 @@ describe("FundingRadar — Build Integrity & LIVE Read-Only Smoke Test", () => {
     const btc = snap.coins.BTC;
     assert.ok(btc, "BTC must be present in live snapshot");
     assert.ok(Object.keys(btc.ratesByVenue).length >= 4, "BTC should span >= 4 live venues");
+    assert.ok(
+      snap.activeVenues.includes("polymarket_perps"),
+      `expected polymarket_perps in live venues, got: ${snap.activeVenues.join(", ")}`
+    );
+    assert.ok(
+      snap.polymarketPerps && snap.polymarketPerps.totalMarkets >= 50,
+      `expected >= 50 live Polymarket Perps markets, got ${snap.polymarketPerps?.totalMarkets}`
+    );
 
     console.log(
       `\n[LIVE SMOKE] Venues live (${snap.activeVenuesCount}): ${snap.activeVenues.join(", ")}`

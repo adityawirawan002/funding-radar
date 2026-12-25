@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>FundingRadar — Cross-Venue Perp Funding & Basis Arbitrage Radar</title>
-  <meta name="description" content="Real-time cross-venue perpetual futures funding rate arbitrage scanner across Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io. Free live spreads & MCP server; $9/$25 Base/Solana USDC Pro desk & Discord/Telegram push alerts.">
+  <meta name="description" content="Real-time cross-venue perpetual futures funding rate arbitrage scanner across Hyperliquid, Polymarket Perps (89 markets), Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io. Free live spreads & MCP server; $9/$25 Base/Solana USDC Pro desk & Discord/Telegram push alerts.">
   <meta name="theme-color" content="#07090b">
   <meta property="og:title" content="FundingRadar — Cross-Venue Perp Funding Arbitrage Radar">
-  <meta property="og:description" content="Live annualized funding rate spreads across 8 perp venues, DEX-only mode, fee-adjusted net APR, free MCP server, and 5-minute Discord/Telegram alerts.">
+  <meta property="og:description" content="Live annualized funding rate spreads across 8+ live perp venues including Polymarket Perps (Pre-IPO AI, H100 GPU, Equities, Crypto), DEX-only mode, fee-adjusted net APR, free MCP server, and 5-minute Discord/Telegram alerts.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://funding.monis.dpdns.org/">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -321,6 +321,36 @@
     }
     .state-box strong{display:block;color:var(--text);margin-bottom:6px;font-size:14px}
 
+    /* Main Panel View Tabs & Polymarket Perps */
+    .view-tabs{
+      display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+      padding:10px 14px;border-bottom:1px solid var(--line);background:rgba(13,16,20,.92);
+    }
+    .view-tab-group{display:flex;gap:6px;flex-wrap:wrap}
+    .view-tab{
+      padding:7px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel-2);
+      color:var(--muted);font-family:var(--mono);font-size:11px;font-weight:600;
+      transition:all .15s;
+    }
+    .view-tab:hover{color:var(--text);border-color:rgba(52,211,153,.4)}
+    .view-tab.active{
+      background:var(--emerald-dim);border-color:rgba(52,211,153,.45);color:var(--emerald);
+    }
+    .pm-cat-badge{
+      display:inline-block;padding:2px 6px;border-radius:5px;
+      font-family:var(--mono);font-size:9.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;
+    }
+    .pm-cat-pre_ipo{background:rgba(245,158,11,.15);color:#fbbf24;border:1px solid rgba(245,158,11,.32)}
+    .pm-cat-commodity{background:rgba(56,189,248,.14);color:#38bdf8;border:1px solid rgba(56,189,248,.32)}
+    .pm-cat-equity{background:rgba(167,139,250,.15);color:#c4b5fd;border:1px solid rgba(167,139,250,.32)}
+    .pm-cat-index{background:rgba(148,163,184,.15);color:#cbd5e1;border:1px solid rgba(148,163,184,.32)}
+    .pm-cat-crypto{background:var(--emerald-dim);color:var(--emerald);border:1px solid rgba(52,211,153,.32)}
+    .pm-cat-other{background:rgba(255,255,255,.07);color:var(--muted)}
+    .pm-lev{
+      display:inline-block;margin-left:5px;padding:1px 5px;border-radius:4px;
+      background:rgba(255,255,255,.07);color:var(--muted);font-family:var(--mono);font-size:9.5px;
+    }
+
     /* Sidebar */
     .sidebar{display:flex;flex-direction:column;gap:16px}
     .card{
@@ -448,6 +478,7 @@
     </a>
     <nav class="nav" aria-label="Primary">
       <a href="#spreads">Live Spreads</a>
+      <a href="/polymarket-perps-funding">Polymarket Perps</a>
       <a href="#venues">Venues</a>
       <a href="#pro-desk">Pro Alerts</a>
       <a href="#mcp">Free MCP</a>
@@ -463,10 +494,11 @@
       <div class="eyebrow">Cross-Venue Perpetual Funding &amp; Basis Arbitrage · Zero API Keys · Zero KYC</div>
       <h1>Capture the <em>spread</em> before funding flips.</h1>
       <p class="lede">
-        Live annualized funding rate spreads across <strong>Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io</strong> — normalized to exact venue intervals, filtered by Hyperliquid Open Interest, and adjusted for conservative 7-day round-trip taker fees.
+        Live annualized funding rate spreads across <strong>Hyperliquid, Polymarket Perps (89 markets), Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io</strong> — normalized to exact venue intervals, filtered by Hyperliquid Open Interest, and adjusted for conservative 7-day round-trip taker fees.
       </p>
       <div class="hero-actions">
         <button class="btn primary" type="button" data-action="open-pro">Unlock Pro Desk ($9 / 7d USDC)</button>
+        <a class="btn ghost" href="/polymarket-perps-funding">Polymarket Perps (89 Markets)</a>
         <a class="btn ghost" href="#mcp">Connect Free MCP</a>
         <a class="btn ghost" href="/api/opportunities" target="_blank" rel="noopener">Live JSON Feed</a>
       </div>
@@ -510,45 +542,97 @@
 
     <section class="layout" id="spreads">
       <div class="panel">
-        <div class="controls">
-          <div class="ctrl-group">
-            <div class="seg" role="group" aria-label="Venue universe">
-              <button type="button" class="active" data-mode="all">All Venues</button>
-              <button type="button" data-mode="dex">DEX-Only</button>
+        <div class="view-tabs" role="tablist" aria-label="FundingRadar Views">
+          <div class="view-tab-group">
+            <button type="button" class="view-tab active" role="tab" aria-selected="true" data-view="arb">Cross-Venue Arb Matrix</button>
+            <button type="button" class="view-tab" role="tab" aria-selected="false" data-view="pm" id="pm-tab-btn">Polymarket Perps (89 Markets: Pre-IPO · GPU · Crypto · Equities)</button>
+          </div>
+          <a class="row-exec-link" href="/polymarket-perps-funding">Full SEO Report &rarr;</a>
+        </div>
+
+        <div id="arb-view">
+          <div class="controls">
+            <div class="ctrl-group">
+              <div class="seg" role="group" aria-label="Venue universe">
+                <button type="button" class="active" data-mode="all">All Venues</button>
+                <button type="button" data-mode="dex">DEX-Only</button>
+              </div>
+              <button type="button" class="chip-btn active" data-oi="500000">OI ≥ $500K</button>
+              <button type="button" class="chip-btn" data-oi="2000000">≥ $2M</button>
+              <button type="button" class="chip-btn" data-oi="10000000">≥ $10M</button>
+              <button type="button" class="chip-btn" data-oi="0">All OI</button>
             </div>
-            <button type="button" class="chip-btn active" data-oi="500000">OI ≥ $500K</button>
-            <button type="button" class="chip-btn" data-oi="2000000">≥ $2M</button>
-            <button type="button" class="chip-btn" data-oi="10000000">≥ $10M</button>
-            <button type="button" class="chip-btn" data-oi="0">All OI</button>
+            <div class="ctrl-group">
+              <input class="search-input" id="symbol-search" type="text" placeholder="Filter symbol (XMR)…" aria-label="Filter symbol">
+              <button class="btn ghost sm" type="button" data-action="refresh">Refresh</button>
+              <button class="btn ghost sm" type="button" id="csv-btn" data-action="download-csv" hidden>CSV</button>
+            </div>
           </div>
-          <div class="ctrl-group">
-            <input class="search-input" id="symbol-search" type="text" placeholder="Filter symbol (XMR)…" aria-label="Filter symbol">
-            <button class="btn ghost sm" type="button" data-action="refresh">Refresh</button>
-            <button class="btn ghost sm" type="button" id="csv-btn" data-action="download-csv" hidden>CSV</button>
+
+          <div class="meta-bar">
+            <span id="feed-status">Fetching live venue rates…</span>
+            <span id="tier-status">Free Tier · Top 12 Spreads</span>
+          </div>
+
+          <div class="table-wrap">
+            <table class="matrix" aria-label="Top Funding Arbitrage Spreads">
+              <thead>
+                <tr>
+                  <th>Symbol / HL OI</th>
+                  <th>Short Leg</th>
+                  <th>Long Leg</th>
+                  <th class="num">Gross APR</th>
+                  <th class="num">Est. Net (7d)</th>
+                  <th class="num">Score / Venues</th>
+                </tr>
+              </thead>
+              <tbody id="matrix-body">
+                <tr><td colspan="6" class="state-box"><strong>Scanning 8+ live perp venues…</strong>Normalizing 1h, 4h, and 8h funding rates to annualized APR.</td></tr>
+              </tbody>
+            </table>
           </div>
         </div>
 
-        <div class="meta-bar">
-          <span id="feed-status">Fetching live venue rates…</span>
-          <span id="tier-status">Free Tier · Top 12 Spreads</span>
-        </div>
+        <div id="pm-view" hidden>
+          <div class="controls">
+            <div class="ctrl-group">
+              <button type="button" class="chip-btn active" data-pm-cat="all">All</button>
+              <button type="button" class="chip-btn" data-pm-cat="pre_ipo">Pre-IPO</button>
+              <button type="button" class="chip-btn" data-pm-cat="gpu_commodity">GPU &amp; Commodity</button>
+              <button type="button" class="chip-btn" data-pm-cat="equities">Equities</button>
+              <button type="button" class="chip-btn" data-pm-cat="crypto">Crypto</button>
+            </div>
+            <div class="ctrl-group">
+              <div class="seg" role="group" aria-label="Polymarket Perps sort">
+                <button type="button" class="active" data-pm-sort="apr">Sort |APR|</button>
+                <button type="button" data-pm-sort="oi">Sort OI</button>
+              </div>
+              <input class="search-input" id="pm-search" type="text" placeholder="Filter OPENAI, H100, BTC…" aria-label="Filter Polymarket Perps">
+            </div>
+          </div>
 
-        <div class="table-wrap">
-          <table class="matrix" aria-label="Top Funding Arbitrage Spreads">
-            <thead>
-              <tr>
-                <th>Symbol / HL OI</th>
-                <th>Short Leg</th>
-                <th>Long Leg</th>
-                <th class="num">Gross APR</th>
-                <th class="num">Est. Net (7d)</th>
-                <th class="num">Score / Venues</th>
-              </tr>
-            </thead>
-            <tbody id="matrix-body">
-              <tr><td colspan="6" class="state-box"><strong>Scanning 8 perp venues…</strong>Normalizing 1h, 4h, and 8h funding rates to annualized APR.</td></tr>
-            </tbody>
-          </table>
+          <div class="meta-bar">
+            <span id="pm-status">Loading live Polymarket Perps (89 markets)…</span>
+            <span>1h funding · <a href="/api/polymarket-perps" target="_blank" rel="noopener">JSON API</a></span>
+          </div>
+
+          <div class="table-wrap">
+            <table class="matrix" aria-label="Polymarket Perps Live Funding Rates">
+              <thead>
+                <tr>
+                  <th>Contract</th>
+                  <th>Category</th>
+                  <th class="num">Mark Price</th>
+                  <th class="num">OI (USD)</th>
+                  <th class="num">Long / Short</th>
+                  <th class="num">1h / Ann. APR</th>
+                </tr>
+              </thead>
+              <tbody id="pm-body">
+                <tr><td colspan="6" class="state-box"><strong>Loading Polymarket Perps…</strong>Fetching 89 live Pre-IPO, GPU, Equity, Commodity &amp; Crypto contracts.</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
 
@@ -608,7 +692,7 @@
             </div>
             <label class="check-row">
               <input id="alert-dex" type="checkbox">
-              <span>DEX-Only spreads (HL / Lighter / dYdX / Aster)</span>
+              <span>DEX-Only spreads (HL / Polymarket Perps / Lighter / dYdX / Aster)</span>
             </label>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
               <button class="btn primary sm" style="flex:1" type="submit">Save Alerts</button>
@@ -622,7 +706,7 @@
         <div class="card" id="mcp">
           <div class="card-kicker">Streamable HTTP + Stdio</div>
           <h3>Free Agent MCP Server</h3>
-          <p>Connect Claude, Cursor, Windsurf, or Codex to 3 live funding tools with zero API keys.</p>
+          <p>Connect Claude, Cursor, Windsurf, or Codex to 4 live funding tools (including <code>get_polymarket_perps_funding</code>) with zero API keys.</p>
           <div class="code-box" id="mcp-url-box">https://funding.monis.dpdns.org/mcp</div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button class="btn ghost sm" type="button" data-action="copy" data-copy="https://funding.monis.dpdns.org/mcp">Copy MCP URL</button>
@@ -791,6 +875,7 @@
         key: localStorage.getItem(STORAGE_KEY) || "",
         checkout: loadStoredCheckout(),
         plan: "pro30",
+        view: "arb",
         dexOnly: false,
         minOiUsd: 500000,
         symbol: "",
@@ -798,6 +883,10 @@
         expanded: null,
         detailCache: new Map(),
         opportunities: [],
+        pmMarkets: [],
+        pmCategory: "all",
+        pmSort: "apr",
+        pmSearch: "",
         timer: null
       };
 
@@ -943,6 +1032,90 @@
         body.innerHTML = rows.join("");
       }
 
+      function pmCatLabel(cat) {
+        if (cat === "pre_ipo") return "Pre-IPO";
+        if (cat === "commodity") return "GPU / Comm";
+        if (cat === "equity") return "Equity";
+        if (cat === "index") return "Index";
+        if (cat === "crypto") return "Crypto";
+        return String(cat || "Other");
+      }
+
+      function renderPolymarketPerps() {
+        const body = $("#pm-body");
+        if (!body) return;
+        const q = state.pmSearch.trim().toLowerCase();
+        let list = state.pmMarkets.filter((m) => {
+          if (state.pmCategory === "gpu_commodity") {
+            if (m.category !== "commodity") return false;
+          } else if (state.pmCategory === "equities") {
+            if (m.category !== "equity" && m.category !== "index") return false;
+          } else if (state.pmCategory !== "all" && m.category !== state.pmCategory) {
+            return false;
+          }
+          if (q) {
+            const hay = `${m.symbol} ${m.displaySymbol || ""} ${m.category || ""}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+        list = list.slice().sort((a, b) =>
+          state.pmSort === "oi"
+            ? Number(b.oiUsd || 0) - Number(a.oiUsd || 0) || Math.abs(Number(b.fundingAprPct || 0)) - Math.abs(Number(a.fundingAprPct || 0))
+            : Math.abs(Number(b.fundingAprPct || 0)) - Math.abs(Number(a.fundingAprPct || 0)) || Number(b.oiUsd || 0) - Number(a.oiUsd || 0)
+        );
+        if (!list.length) {
+          body.innerHTML =
+            `<tr><td colspan="6" class="state-box"><strong>No matching Polymarket Perps</strong>Try switching category or clearing the filter.</td></tr>`;
+          return;
+        }
+        body.innerHTML = list
+          .map((m) => {
+            const apr = Number(m.fundingAprPct || 0);
+            const cls = apr > 0 ? "apr-pos" : apr < 0 ? "apr-neg" : "";
+            const r1h = (Number(m.fundingRate1h || 0) * 100).toFixed(4);
+            const catKey = ["pre_ipo", "commodity", "equity", "index", "crypto"].includes(m.category)
+              ? m.category
+              : "other";
+            return (
+              `<tr>` +
+              `<td><div class="sym-cell"><span class="sym-name">${esc(m.symbol)}${m.maxLeverage ? `<span class="pm-lev">${esc(m.maxLeverage)}x</span>` : ""}</span>` +
+              `<span class="sym-sub">${esc(m.displaySymbol && m.displaySymbol !== m.symbol ? m.displaySymbol : m.fundingInterval || "1h")}</span></div></td>` +
+              `<td><span class="pm-cat-badge pm-cat-${catKey}">${esc(pmCatLabel(m.category))}</span></td>` +
+              `<td class="num">${esc(fmtPrice(m.markPrice) || "—")}</td>` +
+              `<td class="num">${fmtUsd(m.oiUsd)}</td>` +
+              `<td class="num"><span class="apr-pos">${esc(m.longCount ?? 0)}</span> / <span class="apr-neg">${esc(m.shortCount ?? 0)}</span></td>` +
+              `<td class="num"><span class="spread-net ${apr >= 0 ? "pos" : "neg"} ${cls}">${fmtApr(apr)}</span>` +
+              `<span class="sub-metric">${esc(r1h)}% / 1h</span></td>` +
+              `</tr>`
+            );
+          })
+          .join("");
+      }
+
+      async function loadPolymarketPerps() {
+        try {
+          const res = await fetch("/api/polymarket-perps");
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.message || `HTTP ${res.status}`);
+          state.pmMarkets = Array.isArray(data.markets) ? data.markets : [];
+          const total = data.totalMarkets || state.pmMarkets.length;
+          const tabBtn = $("#pm-tab-btn");
+          if (tabBtn) {
+            tabBtn.textContent = `Polymarket Perps (${total} Markets: Pre-IPO · GPU · Crypto · Equities)`;
+          }
+          const st = data.stats || {};
+          const statusEl = $("#pm-status");
+          if (statusEl) {
+            statusEl.textContent = `${total} live contracts · Total OI ${fmtUsd(st.totalOiUsd || 0)} · Peak ${esc(st.topAbsAprSymbol || "—")} (${fmtApr(st.topAbsAprPct || 0)})`;
+          }
+          renderPolymarketPerps();
+        } catch (err) {
+          const statusEl = $("#pm-status");
+          if (statusEl) statusEl.textContent = `Polymarket Perps error: ${err.message}`;
+        }
+      }
+
       async function loadCoinDetail(symbol) {
         if (state.detailCache.has(symbol)) return;
         try {
@@ -1000,6 +1173,7 @@
           $("#matrix-body").innerHTML =
             `<tr><td colspan="6" class="state-box"><strong>Could not load live spreads</strong>${esc(err.message)}</td></tr>`;
         }
+        loadPolymarketPerps();
       }
 
       function saveCheckout(intent) {
@@ -1609,6 +1783,33 @@
       }
 
       document.addEventListener("click", (ev) => {
+        const viewBtn = ev.target.closest("[data-view]");
+        if (viewBtn) {
+          state.view = viewBtn.dataset.view === "pm" ? "pm" : "arb";
+          $$("[data-view]").forEach((b) => {
+            const on = b === viewBtn;
+            b.classList.toggle("active", on);
+            b.setAttribute("aria-selected", on ? "true" : "false");
+          });
+          $("#arb-view").hidden = state.view !== "arb";
+          $("#pm-view").hidden = state.view !== "pm";
+          if (state.view === "pm") renderPolymarketPerps();
+          return;
+        }
+        const pmCatBtn = ev.target.closest("[data-pm-cat]");
+        if (pmCatBtn) {
+          state.pmCategory = pmCatBtn.dataset.pmCat || "all";
+          $$("[data-pm-cat]").forEach((b) => b.classList.toggle("active", b === pmCatBtn));
+          renderPolymarketPerps();
+          return;
+        }
+        const pmSortBtn = ev.target.closest("[data-pm-sort]");
+        if (pmSortBtn) {
+          state.pmSort = pmSortBtn.dataset.pmSort === "oi" ? "oi" : "apr";
+          $$("[data-pm-sort]").forEach((b) => b.classList.toggle("active", b === pmSortBtn));
+          renderPolymarketPerps();
+          return;
+        }
         const modeBtn = ev.target.closest("[data-mode]");
         if (modeBtn) {
           state.dexOnly = modeBtn.dataset.mode === "dex";
@@ -1677,6 +1878,10 @@
           state.symbol = ev.target.value || "";
           load();
         }, 280);
+      });
+      $("#pm-search")?.addEventListener("input", (ev) => {
+        state.pmSearch = ev.target.value || "";
+        renderPolymarketPerps();
       });
       $("#alerts-form")?.addEventListener("submit", saveAlerts);
       $("#modal")?.addEventListener("click", (ev) => {
