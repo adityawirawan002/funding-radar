@@ -197,6 +197,15 @@ const HTML_HEADERS = {
     "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 };
 
+const OG_SVG_HEADERS = {
+  "content-type": "image/svg+xml; charset=utf-8",
+  "cache-control": "public, max-age=300",
+  "content-security-policy": "default-src 'none'",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "strict-origin-when-cross-origin",
+  "cross-origin-opener-policy": "same-origin"
+};
+
 /* ------------------------------------------------------------------ */
 /* Small utilities                                                     */
 /* ------------------------------------------------------------------ */
@@ -3137,6 +3146,13 @@ export function renderPolymarketPerpsSeoHtml(pmData) {
   <meta property="og:description" content="Track 1h funding APR, open interest, and L/S trader counts across Polymarket Perps Pre-IPO AI, GPU compute, equities, commodities, and crypto — plus cross-venue spreads vs Hyperliquid, Binance, Bybit, Lighter, and dYdX.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="${canonical}">
+  <meta property="og:image" content="${BASE_URL}/og/default.svg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Live Polymarket Perps Funding Rates (${totalCount} Markets) — FundingRadar">
+  <meta name="twitter:description" content="Track 1h funding APR, open interest, and L/S trader counts across Polymarket Perps Pre-IPO AI, GPU compute, equities, commodities, and crypto — plus cross-venue spreads vs Hyperliquid, Binance, Bybit, Lighter, and dYdX.">
+  <meta name="twitter:image" content="${BASE_URL}/og/default.svg">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <script type="application/ld+json">${jsonLd}</script>
   <style>
@@ -3489,6 +3505,7 @@ export function renderSymbolFundingSeoHtml(
   const sym = String(symbol || "").toUpperCase();
   const venueRows = buildSymbolVenueRows(coin, polyMarket);
   const canonical = `${BASE_URL}/funding/${encodeURIComponent(sym)}`;
+  const ogImageUrl = `${BASE_URL}/og/funding/${encodeURIComponent(sym)}.svg`;
   const highest = venueRows[0] || null;
   const lowest = venueRows.length > 1 ? venueRows[venueRows.length - 1] : highest;
   const spread =
@@ -3628,9 +3645,13 @@ export function renderSymbolFundingSeoHtml(
   <meta property="og:type" content="website">
   <meta property="og:url" content="${escHtml(canonical)}">
   <meta property="og:site_name" content="Moni Funding Radar">
-  <meta name="twitter:card" content="summary">
+  <meta property="og:image" content="${escHtml(ogImageUrl)}">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="${escHtml(pageTitle)}">
   <meta name="twitter:description" content="${escHtml(metaDesc)}">
+  <meta name="twitter:image" content="${escHtml(ogImageUrl)}">
   <link rel="icon" type="image/svg+xml" href="${FAVICON_DATA_URI}">
   <script type="application/ld+json">${jsonLd}</script>
   <style>
@@ -3891,6 +3912,230 @@ async function handleSymbolFundingSeo(request, env, rawSegment) {
     status: 200,
     headers: { ...HTML_HEADERS, "cache-control": "public, max-age=30" }
   });
+}
+
+/* ------------------------------------------------------------------ */
+/* Dynamic 1200x630 Pure-SSR OpenGraph SVG Cards                       */
+/* ------------------------------------------------------------------ */
+
+const OG_PREIPO_SET = new Set(["OPENAI", "ANTHROPIC", "SPACEX", "STRIPE", "XAI", "DATABRICKS", "PERPLEXITY", "ANDURIL"]);
+const OG_GPU_SET = new Set(["H100", "B200", "A100", "H200", "GB200"]);
+const OG_EQUITY_SET = new Set(["NVDA", "TSLA", "AAPL", "MSFT", "AMZN", "META", "GOOGL", "PLTR", "COIN", "MSTR", "AMD", "HOOD"]);
+const OG_MACRO_SET = new Set(["GOLD", "XAU", "SILVER", "XAG", "OIL", "SPX", "NDX", "SPY", "QQQ"]);
+
+function sanitizeOgLabel(raw, maxLen = 28) {
+  return String(raw || "")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function renderOgDefaultSvg() {
+  const title1 = escHtml("Cross-Venue Perp Funding");
+  const title2Prefix = escHtml("& Carry ");
+  const title2Accent = escHtml("Arbitrage Radar");
+  const subhead = escHtml("Hyperliquid · Polymarket Perps (89) · Binance · Bybit · Lighter · dYdX v4 · Aster · Gate");
+  const badge = escHtml("8 LIVE PERP VENUES");
+  const domain = escHtml("funding.monis.dpdns.org");
+  const footRight = escHtml("FEE-ADJUSTED 7D NET APR · FREE MCP SERVER");
+  const m1Title = escHtml("VENUE COVERAGE");
+  const m1Val = escHtml("8+ CEX & DEX");
+  const m1Sub = escHtml("Hyperliquid, Binance, Bybit, Lighter, dYdX");
+  const m2Title = escHtml("POLYMARKET PERPS");
+  const m2Val = escHtml("89 Markets");
+  const m2Sub = escHtml("Pre-IPO AI, H100 GPU, Equities & Crypto");
+  const m3Title = escHtml("CARRY MATH & ALERTS");
+  const m3Val = escHtml("5-Min Cron");
+  const m3Sub = escHtml("7d net APR after fees · Discord & Telegram");
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-label="FundingRadar Cross-Venue Perp Funding Arbitrage Radar">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#07090b"/>
+      <stop offset="58%" stop-color="#0b1015"/>
+      <stop offset="100%" stop-color="#0d1614"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="85%" cy="16%" r="54%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow2" cx="12%" cy="88%" r="45%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#f59e0b" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#1f2732" stroke-width="1" opacity="0.55"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <rect width="1200" height="630" fill="url(#grid)"/>
+  <rect width="1200" height="630" fill="url(#glow)"/>
+  <rect width="1200" height="630" fill="url(#glow2)"/>
+  <rect x="36" y="36" width="1128" height="558" rx="22" fill="#0d1014" fill-opacity="0.92" stroke="#1f2732" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g transform="translate(76, 72)">
+    <rect width="54" height="54" rx="14" fill="#34d399"/>
+    <path d="M16 37V17h20v6H23v4h11v6H23v4h-7z" fill="#06120e"/>
+    <text x="72" y="25" fill="#edeae0" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="26" font-weight="800" letter-spacing="-0.02em">FundingRadar</text>
+    <text x="72" y="47" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" letter-spacing="0.12em">PERP FUNDING &amp; BASIS ARBITRAGE</text>
+  </g>
+  <g transform="translate(862, 80)">
+    <rect width="262" height="38" rx="19" fill="#0e1b17" stroke="#34d399" stroke-opacity="0.55" stroke-width="1.5"/>
+    <circle cx="22" cy="19" r="5" fill="#34d399"/>
+    <text x="38" y="24" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700" letter-spacing="0.08em">${badge}</text>
+  </g>
+
+  <!-- Hero -->
+  <text x="76" y="226" fill="#edeae0" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="58" font-weight="800" letter-spacing="-0.03em">${title1}</text>
+  <text x="76" y="296" fill="#edeae0" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="58" font-weight="800" letter-spacing="-0.03em">${title2Prefix}<tspan fill="#34d399">${title2Accent}</tspan></text>
+  <text x="76" y="348" fill="#8d97a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="22" font-weight="500">${subhead}</text>
+
+  <!-- Metric Cards -->
+  <g transform="translate(76, 390)">
+    <rect width="336" height="118" rx="14" fill="#12171e" stroke="#1f2732" stroke-width="1.5"/>
+    <text x="22" y="32" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" letter-spacing="0.1em">${m1Title}</text>
+    <text x="22" y="70" fill="#34d399" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="30" font-weight="800">${m1Val}</text>
+    <text x="22" y="98" fill="#8d97a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="14">${m1Sub}</text>
+  </g>
+  <g transform="translate(432, 390)">
+    <rect width="336" height="118" rx="14" fill="#12171e" stroke="#1f2732" stroke-width="1.5"/>
+    <text x="22" y="32" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" letter-spacing="0.1em">${m2Title}</text>
+    <text x="22" y="70" fill="#f59e0b" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="30" font-weight="800">${m2Val}</text>
+    <text x="22" y="98" fill="#8d97a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="14">${m2Sub}</text>
+  </g>
+  <g transform="translate(788, 390)">
+    <rect width="336" height="118" rx="14" fill="#12171e" stroke="#1f2732" stroke-width="1.5"/>
+    <text x="22" y="32" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" letter-spacing="0.1em">${m3Title}</text>
+    <text x="22" y="70" fill="#38bdf8" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="30" font-weight="800">${m3Val}</text>
+    <text x="22" y="98" fill="#8d97a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="14">${m3Sub}</text>
+  </g>
+
+  <!-- Footer -->
+  <line x1="76" y1="538" x2="1124" y2="538" stroke="#1f2732" stroke-width="1"/>
+  <text x="76" y="568" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="16" font-weight="700">${domain}</text>
+  <text x="1124" y="568" text-anchor="end" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" letter-spacing="0.06em">${footRight}</text>
+</svg>`;
+}
+
+export function renderOgFundingSymbolSvg(rawSymbol) {
+  const cleaned = sanitizeOgLabel(rawSymbol, 24);
+  const normalized = normalizeFundingRouteSymbol(cleaned);
+  const displaySym = normalized || cleaned.toUpperCase() || "PERP";
+  const safeSym = escHtml(displaySym);
+
+  let categoryLabel = "8-VENUE PERP CARRY";
+  let accent = "#34d399";
+  let venueNote = "Hyperliquid · Binance · Bybit · Lighter · dYdX v4 · Gate";
+  let card2Val = "8 Venues";
+  let card2Sub = "Short highest APR / Long lowest APR";
+
+  if (OG_PREIPO_SET.has(displaySym)) {
+    categoryLabel = "PRE-IPO AI · POLYMARKET PERPS";
+    accent = "#f59e0b";
+    venueNote = `Polymarket Perps ${displaySym}-USD 1h funding APR, open interest & L/S positioning`;
+    card2Val = "Polymarket Perps";
+    card2Sub = "1h funding rate & trader L/S balance";
+  } else if (OG_GPU_SET.has(displaySym)) {
+    categoryLabel = "GPU COMPUTE · POLYMARKET PERPS";
+    accent = "#38bdf8";
+    venueNote = `Polymarket Perps ${displaySym}-USD compute index 1h funding APR & carry radar`;
+    card2Val = "Polymarket Perps";
+    card2Sub = "GPU compute perpetual funding & OI";
+  } else if (OG_EQUITY_SET.has(displaySym)) {
+    categoryLabel = "EQUITY PERP · POLYMARKET PERPS";
+    accent = "#38bdf8";
+    venueNote = `Polymarket Perps ${displaySym}-USD equity perpetual funding APR & cross-venue carry`;
+    card2Val = "Polymarket Perps";
+    card2Sub = "24/7 equity perp 1h funding & OI";
+  } else if (OG_MACRO_SET.has(displaySym)) {
+    categoryLabel = "MACRO / COMMODITY PERP";
+    accent = "#f59e0b";
+    venueNote = `Live ${displaySym} perpetual funding rates, annualized APR & cross-venue carry`;
+    card2Val = "Cross-Venue";
+    card2Sub = "Polymarket Perps & DEX/CEX perps";
+  }
+
+  const heroTitle1 = escHtml(`${displaySym} Perpetual Funding`);
+  const heroTitle2Prefix = escHtml("Live ");
+  const heroTitle2Accent = escHtml("Cross-Venue Carry");
+  const subhead = escHtml(venueNote.slice(0, 84));
+  const badge = escHtml(categoryLabel);
+  const routePath = escHtml(`funding.monis.dpdns.org/funding/${displaySym}`);
+  const footRight = escHtml("LIVE 1H / 8H / 7D NET APR · FREE MCP");
+  const card1Val = escHtml(`${displaySym}-PERP`);
+  const card1Sub = escHtml("Annualized funding & basis radar");
+  const card2ValEsc = escHtml(card2Val);
+  const card2SubEsc = escHtml(card2Sub);
+  const card3ValEsc = escHtml("7d Net APR");
+  const card3SubEsc = escHtml("Fee-adjusted carry + breakeven days");
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-label="${safeSym} Perpetual Funding Rate Arbitrage — FundingRadar">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#07090b"/>
+      <stop offset="58%" stop-color="#0b1015"/>
+      <stop offset="100%" stop-color="#0e1615"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="84%" cy="18%" r="52%">
+      <stop offset="0%" stop-color="${accent}" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="${accent}" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#1f2732" stroke-width="1" opacity="0.55"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <rect width="1200" height="630" fill="url(#grid)"/>
+  <rect width="1200" height="630" fill="url(#glow)"/>
+  <rect x="36" y="36" width="1128" height="558" rx="22" fill="#0d1014" fill-opacity="0.92" stroke="#1f2732" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g transform="translate(76, 72)">
+    <rect width="54" height="54" rx="14" fill="#34d399"/>
+    <path d="M16 37V17h20v6H23v4h11v6H23v4h-7z" fill="#06120e"/>
+    <text x="72" y="25" fill="#edeae0" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="26" font-weight="800" letter-spacing="-0.02em">FundingRadar</text>
+    <text x="72" y="47" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" letter-spacing="0.12em">LIVE SYMBOL FUNDING SHEET</text>
+  </g>
+  <g transform="translate(764, 80)">
+    <rect width="360" height="38" rx="19" fill="#12171e" stroke="${accent}" stroke-opacity="0.6" stroke-width="1.5"/>
+    <circle cx="22" cy="19" r="5" fill="${accent}"/>
+    <text x="38" y="24" fill="${accent}" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700" letter-spacing="0.06em">${badge}</text>
+  </g>
+
+  <!-- Hero -->
+  <text x="76" y="226" fill="#edeae0" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="56" font-weight="800" letter-spacing="-0.03em">${heroTitle1}</text>
+  <text x="76" y="296" fill="#edeae0" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="56" font-weight="800" letter-spacing="-0.03em">${heroTitle2Prefix}<tspan fill="${accent}">${heroTitle2Accent}</tspan></text>
+  <text x="76" y="348" fill="#8d97a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="22" font-weight="500">${subhead}</text>
+
+  <!-- Metric Cards -->
+  <g transform="translate(76, 390)">
+    <rect width="336" height="118" rx="14" fill="#12171e" stroke="#1f2732" stroke-width="1.5"/>
+    <text x="22" y="32" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" letter-spacing="0.1em">CONTRACT</text>
+    <text x="22" y="70" fill="${accent}" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="28" font-weight="800">${card1Val}</text>
+    <text x="22" y="98" fill="#8d97a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="14">${card1Sub}</text>
+  </g>
+  <g transform="translate(432, 390)">
+    <rect width="336" height="118" rx="14" fill="#12171e" stroke="#1f2732" stroke-width="1.5"/>
+    <text x="22" y="32" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" letter-spacing="0.1em">VENUE COVERAGE</text>
+    <text x="22" y="70" fill="#edeae0" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="28" font-weight="800">${card2ValEsc}</text>
+    <text x="22" y="98" fill="#8d97a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="14">${card2SubEsc}</text>
+  </g>
+  <g transform="translate(788, 390)">
+    <rect width="336" height="118" rx="14" fill="#12171e" stroke="#1f2732" stroke-width="1.5"/>
+    <text x="22" y="32" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" letter-spacing="0.1em">SPREAD METRICS</text>
+    <text x="22" y="70" fill="#34d399" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="28" font-weight="800">${card3ValEsc}</text>
+    <text x="22" y="98" fill="#8d97a6" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Roboto,Helvetica,Arial,sans-serif" font-size="14">${card3SubEsc}</text>
+  </g>
+
+  <!-- Footer -->
+  <line x1="76" y1="538" x2="1124" y2="538" stroke="#1f2732" stroke-width="1"/>
+  <text x="76" y="568" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="16" font-weight="700">${routePath}</text>
+  <text x="1124" y="568" text-anchor="end" fill="#8d97a6" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" letter-spacing="0.06em">${footRight}</text>
+</svg>`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -5171,6 +5416,33 @@ export async function fetch(request, env = {}, ctx = {}) {
       }
       const rawSeg = path.slice("/funding/".length);
       return handleSymbolFundingSeo(request, env, rawSeg);
+    }
+
+    if (path === "/og/default.svg") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET for OpenGraph cards.");
+      }
+      return new Response(request.method === "HEAD" ? null : renderOgDefaultSvg(), {
+        status: 200,
+        headers: OG_SVG_HEADERS
+      });
+    }
+
+    const ogFundingMatch = path.match(/^\/og\/funding\/([^/]+)\.svg$/);
+    if (ogFundingMatch) {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET for OpenGraph cards.");
+      }
+      let rawSym = ogFundingMatch[1];
+      try {
+        rawSym = decodeURIComponent(ogFundingMatch[1]);
+      } catch {
+        rawSym = ogFundingMatch[1];
+      }
+      return new Response(request.method === "HEAD" ? null : renderOgFundingSymbolSvg(rawSym), {
+        status: 200,
+        headers: OG_SVG_HEADERS
+      });
     }
 
     if (path === "/api" || path === "/api/") {

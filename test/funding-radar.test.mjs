@@ -1785,7 +1785,9 @@ describe("FundingRadar — Programmatic /funding/<symbol> SEO Pages & 35-URL Sit
     assert.match(html, /<title>BTC Live Perpetual Funding Rate &amp; Carry Arbitrage Across 8 Venues \| Moni Funding Radar<\/title>/);
     assert.match(html, /<link rel="canonical" href="https:\/\/funding\.monis\.dpdns\.org\/funding\/BTC">/);
     assert.match(html, /<meta property="og:url" content="https:\/\/funding\.monis\.dpdns\.org\/funding\/BTC">/);
-    assert.match(html, /<meta name="twitter:card" content="summary">/);
+    assert.match(html, /<meta property="og:image" content="https:\/\/funding\.monis\.dpdns\.org\/og\/funding\/BTC\.svg">/);
+    assert.match(html, /<meta name="twitter:card" content="summary_large_image">/);
+    assert.match(html, /<meta name="twitter:image" content="https:\/\/funding\.monis\.dpdns\.org\/og\/funding\/BTC\.svg">/);
     assert.match(html, /<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,/);
 
     // Structured JSON-LD contains both WebPage and FAQPage with all 3 questions
@@ -1929,5 +1931,106 @@ describe("FundingRadar — Programmatic /funding/<symbol> SEO Pages & 35-URL Sit
     ).json();
     assert.equal(mcpAliasRes.result.structuredContent.ok, true);
     assert.equal(mcpAliasRes.result.structuredContent.symbol, "BTC");
+  });
+});
+
+describe("FundingRadar — Dynamic 1200x630 SVG OpenGraph Cards & Meta Tags", () => {
+  it("serves GET and HEAD /og/default.svg and /og/funding/<symbol>.svg with strict CSP, cache headers, and XSS escaping", async () => {
+    const env = { FUNDING_KV: createMockKv() };
+
+    const defRes = await worker.fetch(new Request("https://funding.monis.dpdns.org/og/default.svg"), env);
+    assert.equal(defRes.status, 200);
+    assert.equal(defRes.headers.get("content-type"), "image/svg+xml; charset=utf-8");
+    assert.equal(defRes.headers.get("cache-control"), "public, max-age=300");
+    assert.equal(defRes.headers.get("content-security-policy"), "default-src 'none'");
+    const defSvg = await defRes.text();
+    assert.ok(defSvg.includes('width="1200" height="630" viewBox="0 0 1200 630"'));
+    assert.ok(defSvg.includes("FundingRadar"));
+
+    const defHead = await worker.fetch(
+      new Request("https://funding.monis.dpdns.org/og/default.svg", { method: "HEAD" }),
+      env
+    );
+    assert.equal(defHead.status, 200);
+    assert.equal(defHead.headers.get("content-type"), "image/svg+xml; charset=utf-8");
+    assert.equal(defHead.headers.get("content-security-policy"), "default-src 'none'");
+    assert.equal((await defHead.text()).length, 0);
+
+    const defPost = await worker.fetch(
+      new Request("https://funding.monis.dpdns.org/og/default.svg", { method: "POST" }),
+      env
+    );
+    assert.equal(defPost.status, 405);
+
+    for (const sym of ["OPENAI", "BTC", "H100", "NVDA"]) {
+      const res = await worker.fetch(new Request(`https://funding.monis.dpdns.org/og/funding/${sym}.svg`), env);
+      assert.equal(res.status, 200, `${sym} OG status`);
+      assert.equal(res.headers.get("content-type"), "image/svg+xml; charset=utf-8");
+      assert.equal(res.headers.get("cache-control"), "public, max-age=300");
+      assert.equal(res.headers.get("content-security-policy"), "default-src 'none'");
+      const svg = await res.text();
+      assert.ok(svg.includes('width="1200" height="630" viewBox="0 0 1200 630"'));
+      assert.ok(svg.includes(`${sym} Perpetual Funding`));
+      assert.ok(svg.includes(`funding.monis.dpdns.org/funding/${sym}`));
+    }
+
+    const symHead = await worker.fetch(
+      new Request("https://funding.monis.dpdns.org/og/funding/OPENAI.svg", { method: "HEAD" }),
+      env
+    );
+    assert.equal(symHead.status, 200);
+    assert.equal(symHead.headers.get("content-type"), "image/svg+xml; charset=utf-8");
+    assert.equal((await symHead.text()).length, 0);
+
+    // XSS injection attempt is strictly escaped and produces clean SVG
+    const xss = encodeURIComponent(`<script>alert("xss")</script>`);
+    const xssRes = await worker.fetch(new Request(`https://funding.monis.dpdns.org/og/funding/${xss}.svg`), env);
+    assert.equal(xssRes.status, 200);
+    assert.equal(xssRes.headers.get("content-security-policy"), "default-src 'none'");
+    const xssSvg = await xssRes.text();
+    assert.ok(!xssSvg.includes("<script>"), "Raw <script> leaked into SVG");
+    assert.ok(xssSvg.includes("&lt;SCRIPT&gt;") || xssSvg.includes("&lt;script&gt;"));
+  });
+
+  it("wires og:image, og:image:width/height, twitter:card=summary_large_image, and twitter:image across /, /polymarket-perps-funding, and /funding/<symbol>", async () => {
+    const env = { FUNDING_KV: createMockKv() };
+    const homeHtml = await (await worker.fetch(new Request("https://funding.monis.dpdns.org/"), env)).text();
+    assert.ok(homeHtml.includes('<meta property="og:image" content="https://funding.monis.dpdns.org/og/default.svg">'));
+    assert.ok(homeHtml.includes('<meta property="og:image:width" content="1200">'));
+    assert.ok(homeHtml.includes('<meta property="og:image:height" content="630">'));
+    assert.ok(homeHtml.includes('<meta name="twitter:card" content="summary_large_image">'));
+    assert.ok(homeHtml.includes('<meta name="twitter:image" content="https://funding.monis.dpdns.org/og/default.svg">'));
+
+    const pmHtml = await (
+      await worker.fetch(new Request("https://funding.monis.dpdns.org/polymarket-perps-funding"), env)
+    ).text();
+    assert.ok(pmHtml.includes('<meta property="og:image" content="https://funding.monis.dpdns.org/og/default.svg">'));
+    assert.ok(pmHtml.includes('<meta property="og:image:width" content="1200">'));
+    assert.ok(pmHtml.includes('<meta property="og:image:height" content="630">'));
+    assert.ok(pmHtml.includes('<meta name="twitter:card" content="summary_large_image">'));
+    assert.ok(pmHtml.includes('<meta name="twitter:image" content="https://funding.monis.dpdns.org/og/default.svg">'));
+
+    const openaiHtml = renderSymbolFundingSeoHtml("OPENAI", {
+      polyMarket: {
+        symbol: "OPENAI-USD",
+        baseAsset: "OPENAI",
+        category: "pre_ipo",
+        fundingRate1h: 0.00012,
+        fundingAprPct: 105.12,
+        oiUsd: 1250000,
+        markPrice: 412.5,
+        longCount: 140,
+        shortCount: 92
+      }
+    });
+    assert.ok(
+      openaiHtml.includes('<meta property="og:image" content="https://funding.monis.dpdns.org/og/funding/OPENAI.svg">')
+    );
+    assert.ok(openaiHtml.includes('<meta property="og:image:width" content="1200">'));
+    assert.ok(openaiHtml.includes('<meta property="og:image:height" content="630">'));
+    assert.ok(openaiHtml.includes('<meta name="twitter:card" content="summary_large_image">'));
+    assert.ok(
+      openaiHtml.includes('<meta name="twitter:image" content="https://funding.monis.dpdns.org/og/funding/OPENAI.svg">')
+    );
   });
 });
