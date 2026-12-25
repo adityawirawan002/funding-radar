@@ -4739,6 +4739,17 @@ export async function fetch(request, env = {}, ctx = {}) {
     if (path === "/e4c9a17b3f5248d0a6e18c4b9d20f73a.txt") {
       return textResponse("e4c9a17b3f5248d0a6e18c4b9d20f73a", "text/plain");
     }
+    if (path === "/a94e7c3f8b214d609e5f1a3c7d82b4e6.txt") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET.");
+      }
+      return textResponse(
+        request.method === "HEAD" ? null : "a94e7c3f8b214d609e5f1a3c7d82b4e6",
+        "text/plain",
+        200,
+        { "cache-control": "public, max-age=86400" }
+      );
+    }
     if (path === "/sitemap.xml") {
       return textResponse(SITEMAP_XML, "application/xml");
     }

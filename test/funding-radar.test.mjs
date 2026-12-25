@@ -1741,4 +1741,16 @@ describe("FundingRadar — Build Integrity & LIVE Read-Only Smoke Test", () => {
       );
     }
   });
+
+  it("GET and HEAD /a94e7c3f8b214d609e5f1a3c7d82b4e6.txt serve IndexNow key", async () => {
+    const getRes = await worker.fetch(new Request("https://funding.monis.dpdns.org/a94e7c3f8b214d609e5f1a3c7d82b4e6.txt"), {});
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.headers.get("content-type"), "text/plain; charset=utf-8");
+    assert.equal(await getRes.text(), "a94e7c3f8b214d609e5f1a3c7d82b4e6");
+
+    const headRes = await worker.fetch(new Request("https://funding.monis.dpdns.org/a94e7c3f8b214d609e5f1a3c7d82b4e6.txt", { method: "HEAD" }), {});
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.headers.get("content-type"), "text/plain; charset=utf-8");
+    assert.equal((await headRes.text()).length, 0);
+  });
 });
