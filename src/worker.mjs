@@ -5844,8 +5844,27 @@ export async function fetch(request, env = {}, ctx = {}) {
           headers: { ...CORS, "content-type": "application/json; charset=utf-8" }
         });
       }
+      if (request.method === "GET") {
+        return jsonResponse({
+          ok: true,
+          name: "org.dpdns.monis/funding-radar",
+          service: SERVICE,
+          version: VERSION,
+          title: "FundingRadar Cross-Exchange Perp Funding MCP",
+          transport: "streamable-http",
+          protocolVersion: "2025-03-26",
+          endpoint: `${BASE_URL}/mcp`,
+          auth: "none",
+          authRequired: false,
+          toolCount: MCP_TOOLS.length,
+          tools: MCP_TOOLS.map((t) => ({ name: t.name, description: t.description })),
+          registry: "https://registry.modelcontextprotocol.io/v0.1/servers/org.dpdns.monis%2Ffunding-radar/versions/latest",
+          glama: "https://glama.ai/mcp/connectors/io.github.adityawirawan002/funding-radar",
+          executionRail: "https://route.monis.dpdns.org"
+        }, 200, { "cache-control": "public, max-age=300", allow: "GET, POST, HEAD, DELETE, OPTIONS" });
+      }
       if (request.method !== "POST") {
-        return errorResponse(405, "method_not_allowed", "Use POST for MCP JSON-RPC.");
+        return errorResponse(405, "method_not_allowed", "Use GET or POST for MCP.");
       }
       return handleMcp(request, env);
     }

@@ -1997,6 +1997,7 @@ describe("FundingRadar — Dynamic 1200x630 SVG OpenGraph Cards & Meta Tags", ()
   it("wires og:image, og:image:width/height, twitter:card=summary_large_image, and twitter:image across /, /polymarket-perps-funding, and /funding/<symbol>", async () => {
     const env = { FUNDING_KV: createMockKv() };
     const homeHtml = await (await worker.fetch(new Request("https://funding.monis.dpdns.org/"), env)).text();
+    assert.ok(homeHtml.includes('<link rel="canonical" href="https://funding.monis.dpdns.org/">'));
     assert.ok(homeHtml.includes('<meta property="og:image" content="https://funding.monis.dpdns.org/og/default.svg">'));
     assert.ok(homeHtml.includes('<meta property="og:image:width" content="1200">'));
     assert.ok(homeHtml.includes('<meta property="og:image:height" content="630">'));
@@ -2038,7 +2039,7 @@ describe("FundingRadar — Dynamic 1200x630 SVG OpenGraph Cards & Meta Tags", ()
 });
 
 describe("Root JSON-RPC MCP capture and HEAD /mcp", () => {
-  it("routes POST / JSON-RPC initialize + tools/list to MCP and returns 200 on HEAD /mcp while non-JSON POST / and GET /mcp stay 405", async () => {
+  it("routes POST / JSON-RPC initialize + tools/list to MCP, returns 200 on GET/HEAD /mcp and GET /health, while non-JSON POST / and PUT /mcp stay 405", async () => {
     const env = { SIGNING_SECRET: TEST_SECRET };
     const initRes = await worker.fetch(
       new Request("https://funding.monis.dpdns.org/", {
@@ -2083,7 +2084,22 @@ describe("Root JSON-RPC MCP capture and HEAD /mcp", () => {
     assert.equal(await headMcp.text(), "");
 
     const getMcp = await worker.fetch(new Request("https://funding.monis.dpdns.org/mcp", { method: "GET" }), env);
-    assert.equal(getMcp.status, 405);
+    assert.equal(getMcp.status, 200);
+    const mcpInfo = await getMcp.json();
+    assert.equal(mcpInfo.ok, true);
+    assert.equal(mcpInfo.transport, "streamable-http");
+    assert.equal(mcpInfo.protocolVersion, "2025-03-26");
+    assert.equal(mcpInfo.endpoint, "https://funding.monis.dpdns.org/mcp");
+    assert.ok(Array.isArray(mcpInfo.tools) && mcpInfo.tools.length > 0);
+
+    const putMcp = await worker.fetch(new Request("https://funding.monis.dpdns.org/mcp", { method: "PUT" }), env);
+    assert.equal(putMcp.status, 405);
+
+    const healthAlias = await worker.fetch(new Request("https://funding.monis.dpdns.org/health", { method: "GET" }), env);
+    assert.equal(healthAlias.status, 200);
+    const healthBody = await healthAlias.json();
+    assert.equal(healthBody.ok, true);
+    assert.equal(healthBody.service, "funding-radar");
   });
 });
 
