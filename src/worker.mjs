@@ -5162,6 +5162,17 @@ async function mcpHandle(message, request, env) {
   return mcpErr(id, -32601, `Method not found: ${String(method)}`);
 }
 
+async function isRootJsonRpcPost(request) {
+  const ct = (request.headers.get("content-type") || "").toLowerCase();
+  if (ct.includes("application/json")) return true;
+  try {
+    const raw = (await request.clone().text()).trim();
+    return (raw.startsWith("{") || raw.startsWith("[")) && raw.includes('"jsonrpc"');
+  } catch {
+    return false;
+  }
+}
+
 async function handleMcp(request, env) {
   let body;
   try {
@@ -5397,6 +5408,9 @@ export async function fetch(request, env = {}, ctx = {}) {
 
   try {
     if (path === "/" || path === "/index.html") {
+      if (request.method === "POST" && path === "/" && (await isRootJsonRpcPost(request))) {
+        return handleMcp(request, env);
+      }
       if (request.method !== "GET" && request.method !== "HEAD") {
         return errorResponse(405, "method_not_allowed", "Use GET for the dashboard.");
       }
@@ -5572,6 +5586,12 @@ export async function fetch(request, env = {}, ctx = {}) {
     if (path === "/mcp") {
       if (request.method === "DELETE") {
         return new Response(null, { status: 204, headers: CORS });
+      }
+      if (request.method === "HEAD") {
+        return new Response(null, {
+          status: 200,
+          headers: { ...CORS, "content-type": "application/json; charset=utf-8" }
+        });
       }
       if (request.method !== "POST") {
         return errorResponse(405, "method_not_allowed", "Use POST for MCP JSON-RPC.");

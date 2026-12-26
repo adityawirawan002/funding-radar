@@ -2034,3 +2034,53 @@ describe("FundingRadar — Dynamic 1200x630 SVG OpenGraph Cards & Meta Tags", ()
     );
   });
 });
+
+describe("Root JSON-RPC MCP capture and HEAD /mcp", () => {
+  it("routes POST / JSON-RPC initialize + tools/list to MCP and returns 200 on HEAD /mcp while non-JSON POST / and GET /mcp stay 405", async () => {
+    const env = { SIGNING_SECRET: TEST_SECRET };
+    const initRes = await worker.fetch(
+      new Request("https://funding.monis.dpdns.org/", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })
+      }),
+      env
+    );
+    assert.equal(initRes.status, 200);
+    const initBody = await initRes.json();
+    assert.equal(initBody.jsonrpc, "2.0");
+    assert.equal(initBody.id, 1);
+    assert.ok(initBody.result?.protocolVersion);
+
+    const listRes = await worker.fetch(
+      new Request("https://funding.monis.dpdns.org/", {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })
+      }),
+      env
+    );
+    assert.equal(listRes.status, 200);
+    const listBody = await listRes.json();
+    assert.ok(Array.isArray(listBody.result?.tools) && listBody.result.tools.length > 0);
+
+    const nonJsonPost = await worker.fetch(
+      new Request("https://funding.monis.dpdns.org/", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: "a=1"
+      }),
+      env
+    );
+    assert.equal(nonJsonPost.status, 405);
+
+    const headMcp = await worker.fetch(new Request("https://funding.monis.dpdns.org/mcp", { method: "HEAD" }), env);
+    assert.equal(headMcp.status, 200);
+    assert.equal(headMcp.headers.get("content-type"), "application/json; charset=utf-8");
+    assert.equal(headMcp.headers.get("access-control-allow-origin"), "*");
+    assert.equal(await headMcp.text(), "");
+
+    const getMcp = await worker.fetch(new Request("https://funding.monis.dpdns.org/mcp", { method: "GET" }), env);
+    assert.equal(getMcp.status, 405);
+  });
+});
