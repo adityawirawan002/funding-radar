@@ -5909,7 +5909,25 @@ export async function fetch(request, env = {}, ctx = {}) {
       });
     }
     if (path === "/.well-known/glama.json") {
-      return jsonResponse({ $schema: "https://glama.ai/mcp/schemas/connector.json", maintainers: ["adityawirawan002"] }, 200, { "cache-control": "public, max-age=3600" });
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET for Glama metadata.");
+      }
+      if (request.method === "HEAD") {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "x-content-type-options": "nosniff",
+            "cache-control": "public, max-age=3600",
+            ...CORS
+          }
+        });
+      }
+      return jsonResponse(
+        { $schema: "https://glama.ai/mcp/schemas/connector.json", maintainers: ["adityawirawan002"] },
+        200,
+        { "cache-control": "public, max-age=3600" }
+      );
     }
     if (path === "/.well-known/agent-card.json" || path === "/.well-known/agent.json") {
       return jsonResponse({

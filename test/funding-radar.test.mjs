@@ -2261,4 +2261,24 @@ describe("Live RSS 2.0 (/feed.xml) and JSON Feed 1.1 (/feed.json)", () => {
       __resetSnapshotCache();
     }
   });
+
+  it("serves GET/HEAD /.well-known/glama.json with 200 JSON + CORS and rejects POST with 405", async () => {
+    const env = { PUBLIC_BASE_URL: "https://funding.monis.dpdns.org" };
+    const getRes = await worker.fetch(new Request("https://funding.monis.dpdns.org/.well-known/glama.json"), env);
+    assert.equal(getRes.status, 200);
+    assert.match(getRes.headers.get("content-type") || "", /application\/json/);
+    assert.equal(getRes.headers.get("access-control-allow-origin"), "*");
+    const body = await getRes.json();
+    assert.equal(body.$schema, "https://glama.ai/mcp/schemas/connector.json");
+    assert.deepEqual(body.maintainers, ["adityawirawan002"]);
+
+    const headRes = await worker.fetch(new Request("https://funding.monis.dpdns.org/.well-known/glama.json", { method: "HEAD" }), env);
+    assert.equal(headRes.status, 200);
+    assert.match(headRes.headers.get("content-type") || "", /application\/json/);
+    assert.equal(headRes.headers.get("access-control-allow-origin"), "*");
+    assert.equal(await headRes.text(), "");
+
+    const postRes = await worker.fetch(new Request("https://funding.monis.dpdns.org/.well-known/glama.json", { method: "POST" }), env);
+    assert.equal(postRes.status, 405);
+  });
 });
