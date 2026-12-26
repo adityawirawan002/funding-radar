@@ -29,7 +29,9 @@ import worker, {
   scheduled,
   __resetSnapshotCache,
   __resetMemoryStore,
-  resetX402FeePayerCache
+  resetX402FeePayerCache,
+  renderFundingRssXml,
+  renderFundingJsonFeed
 } from "../dist/worker.mjs";
 
 import {
@@ -2082,5 +2084,165 @@ describe("Root JSON-RPC MCP capture and HEAD /mcp", () => {
 
     const getMcp = await worker.fetch(new Request("https://funding.monis.dpdns.org/mcp", { method: "GET" }), env);
     assert.equal(getMcp.status, 405);
+  });
+});
+
+describe("Live RSS 2.0 (/feed.xml) and JSON Feed 1.1 (/feed.json)", () => {
+  it("serves GET/HEAD /feed.xml and /feed.json with strict XML escaping, CTAs, fallback, and HTML discovery links", async () => {
+    const origFetch = globalThis.fetch;
+    __resetSnapshotCache();
+    const env = { SIGNING_SECRET: TEST_SECRET };
+
+    try {
+      // 1) Mock venues (Hyperliquid + Lighter + Polymarket Perps)
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        if (u.includes("api.hyperliquid.xyz/info")) {
+          const body = JSON.parse(String(init?.body || "{}"));
+          if (body.type === "metaAndAssetCtxs") {
+            return new Response(
+              JSON.stringify([
+                { universe: [{ name: "BTC" }, { name: "ETH" }] },
+                [
+                  { funding: "0.00010", openInterest: "10000", markPx: "90000", dayNtlVlm: "500000000" },
+                  { funding: "-0.00005", openInterest: "100000", markPx: "3000", dayNtlVlm: "300000000" }
+                ]
+              ]),
+              { status: 200, headers: { "content-type": "application/json" } }
+            );
+          }
+          return new Response(
+            JSON.stringify([
+              ["BTC", [["BinPerp", { fundingRate: "-0.0002", fundingIntervalHours: 8 }], ["BybitPerp", { fundingRate: "0.0003", fundingIntervalHours: 8 }]]],
+              ["ETH", [["BinPerp", { fundingRate: "0.0004", fundingIntervalHours: 8 }]]]
+            ]),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+        if (u.includes("api.perpetuals.polymarket.com/v1/info/instruments")) {
+          return new Response(
+            JSON.stringify([
+              { instrument_id: 10, symbol: "OPENAI-USD", display_symbol: "OPENAI-USD", base_asset: "OPENAI", category: "pre_ipo" }
+            ]),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+        if (u.includes("api.perpetuals.polymarket.com/v1/info/tickers")) {
+          return new Response(
+            JSON.stringify([
+              { instrument_id: 10, symbol: "OPENAI-USD", mark_price: 420.5, open_interest: 3000, funding_rate: 0.00015, long_count: 140, short_count: 85 }
+            ]),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 503 });
+      };
+
+      // GET /feed.xml
+      const rssRes = await worker.fetch(new Request("https://funding.monis.dpdns.org/feed.xml"), env);
+      assert.equal(rssRes.status, 200);
+      assert.equal(rssRes.headers.get("content-type"), "application/rss+xml; charset=utf-8");
+      assert.equal(rssRes.headers.get("access-control-allow-origin"), "*");
+      assert.equal(rssRes.headers.get("cache-control"), "public, max-age=120, s-maxage=120");
+      const xml = await rssRes.text();
+      assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
+      assert.ok(xml.includes('<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">'));
+      assert.ok(xml.includes('<atom:link href="https://funding.monis.dpdns.org/feed.xml" rel="self" type="application/rss+xml"/>'));
+      assert.ok(xml.includes("https://funding.monis.dpdns.org/funding/BTC"));
+      assert.ok(xml.includes("https://funding.monis.dpdns.org/funding/OPENAI"));
+      assert.ok(xml.includes("https://sharp.monis.dpdns.org/perps"));
+      assert.ok(xml.includes("https://route.monis.dpdns.org"));
+      assert.ok(xml.includes('<guid isPermaLink="false">'));
+      assert.ok(xml.includes("<pubDate>"));
+
+      // HEAD /feed.xml & POST /feed.xml
+      const headRss = await worker.fetch(new Request("https://funding.monis.dpdns.org/feed.xml", { method: "HEAD" }), env);
+      assert.equal(headRss.status, 200);
+      assert.equal(headRss.headers.get("content-type"), "application/rss+xml; charset=utf-8");
+      assert.equal(headRss.headers.get("access-control-allow-origin"), "*");
+      assert.equal(headRss.headers.get("cache-control"), "public, max-age=120, s-maxage=120");
+      assert.equal(await headRss.text(), "");
+
+      const postRss = await worker.fetch(new Request("https://funding.monis.dpdns.org/feed.xml", { method: "POST" }), env);
+      assert.equal(postRss.status, 405);
+
+      // GET /feed.json
+      const jsonRes = await worker.fetch(new Request("https://funding.monis.dpdns.org/feed.json"), env);
+      assert.equal(jsonRes.status, 200);
+      assert.equal(jsonRes.headers.get("content-type"), "application/feed+json; charset=utf-8");
+      assert.equal(jsonRes.headers.get("access-control-allow-origin"), "*");
+      assert.equal(jsonRes.headers.get("cache-control"), "public, max-age=120, s-maxage=120");
+      const feed = await jsonRes.json();
+      assert.equal(feed.version, "https://jsonfeed.org/version/1.1");
+      assert.equal(feed.home_page_url, "https://funding.monis.dpdns.org/");
+      assert.equal(feed.feed_url, "https://funding.monis.dpdns.org/feed.json");
+      assert.ok(Array.isArray(feed.items) && feed.items.length >= 2 && feed.items.length <= 25);
+      for (const item of feed.items) {
+        assert.ok(typeof item.id === "string" && item.id.length > 0);
+        assert.ok(item.url.startsWith("https://funding.monis.dpdns.org/funding/"));
+        assert.ok(item.content_text.includes("https://sharp.monis.dpdns.org/perps"));
+        assert.ok(item.content_text.includes("https://route.monis.dpdns.org"));
+        assert.ok(Number.isFinite(Date.parse(item.date_published)));
+        assert.ok(Array.isArray(item.tags) && item.tags.length > 0);
+      }
+
+      // HEAD /feed.json & POST /feed.json
+      const headJson = await worker.fetch(new Request("https://funding.monis.dpdns.org/feed.json", { method: "HEAD" }), env);
+      assert.equal(headJson.status, 200);
+      assert.equal(headJson.headers.get("content-type"), "application/feed+json; charset=utf-8");
+      assert.equal(headJson.headers.get("access-control-allow-origin"), "*");
+      assert.equal(await headJson.text(), "");
+
+      const postJson = await worker.fetch(new Request("https://funding.monis.dpdns.org/feed.json", { method: "POST" }), env);
+      assert.equal(postJson.status, 405);
+
+      // 2) HTML <link rel="alternate"> auto-discovery across /, /polymarket-perps-funding, /funding/<symbol>
+      for (const route of ["/", "/polymarket-perps-funding", "/funding/BTC"]) {
+        const pageRes = await worker.fetch(new Request(`https://funding.monis.dpdns.org${route}`), env);
+        assert.equal(pageRes.status, 200, route);
+        assert.ok(pageRes.headers.get("content-security-policy")?.includes("default-src 'self'"), route);
+        const html = await pageRes.text();
+        assert.ok(
+          html.includes('<link rel="alternate" type="application/rss+xml" title="FundingRadar Live Perp Funding Arbitrage Feed (RSS)" href="https://funding.monis.dpdns.org/feed.xml">'),
+          `missing RSS alternate link on ${route}`
+        );
+        assert.ok(
+          html.includes('<link rel="alternate" type="application/feed+json" title="FundingRadar Live Perp Funding Arbitrage Feed (JSON)" href="https://funding.monis.dpdns.org/feed.json">'),
+          `missing JSON Feed alternate link on ${route}`
+        );
+      }
+
+      // 3) Strict XML escaping & control-char sanitization
+      const escapedXml = renderFundingRssXml([
+        {
+          id: "funding-radar:test:1",
+          url: "https://funding.monis.dpdns.org/funding/BTC?a=1&b=2",
+          title: `BTC & <script>alert("xss")</script> 'arb'\u0000`,
+          content_text: `Short A & Long B <img src=x>`,
+          date_published: new Date().toISOString(),
+          tags: ["btc"]
+        }
+      ]);
+      assert.ok(!escapedXml.includes("<script>") && !escapedXml.includes("<img") && !escapedXml.includes("\u0000"));
+      assert.ok(escapedXml.includes("BTC &amp; &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; &#39;arb&#39;"));
+      assert.equal(renderFundingJsonFeed([]).version, "https://jsonfeed.org/version/1.1");
+
+      // 4) Graceful fallback when ALL upstreams fail (never 500!)
+      __resetSnapshotCache();
+      globalThis.fetch = async () => {
+        throw new Error("simulated total upstream outage");
+      };
+      const fbRss = await worker.fetch(new Request("https://funding.monis.dpdns.org/feed.xml"), env);
+      assert.equal(fbRss.status, 200);
+      assert.ok((await fbRss.text()).includes("<item>"));
+      const fbJson = await worker.fetch(new Request("https://funding.monis.dpdns.org/feed.json"), env);
+      assert.equal(fbJson.status, 200);
+      const fbBody = await fbJson.json();
+      assert.equal(fbBody.version, "https://jsonfeed.org/version/1.1");
+      assert.equal(fbBody.items.length, 1);
+    } finally {
+      globalThis.fetch = origFetch;
+      __resetSnapshotCache();
+    }
   });
 });

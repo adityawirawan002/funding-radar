@@ -206,6 +206,20 @@ const OG_SVG_HEADERS = {
   "cross-origin-opener-policy": "same-origin"
 };
 
+const FEED_RSS_HEADERS = {
+  "content-type": "application/rss+xml; charset=utf-8",
+  "cache-control": "public, max-age=120, s-maxage=120",
+  "x-content-type-options": "nosniff",
+  ...CORS
+};
+
+const FEED_JSON_HEADERS = {
+  "content-type": "application/feed+json; charset=utf-8",
+  "cache-control": "public, max-age=120, s-maxage=120",
+  "x-content-type-options": "nosniff",
+  ...CORS
+};
+
 /* ------------------------------------------------------------------ */
 /* Small utilities                                                     */
 /* ------------------------------------------------------------------ */
@@ -2315,6 +2329,11 @@ function escapeHtml(value) {
   return escHtml(value);
 }
 
+function escXml(value) {
+  const clean = String(value ?? "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
+  return escHtml(clean);
+}
+
 function safeJsonLd(obj) {
   return JSON.stringify(obj)
     .replace(/</g, "\\u003c")
@@ -3154,6 +3173,8 @@ export function renderPolymarketPerpsSeoHtml(pmData) {
   <meta name="twitter:description" content="Track 1h funding APR, open interest, and L/S trader counts across Polymarket Perps Pre-IPO AI, GPU compute, equities, commodities, and crypto — plus cross-venue spreads vs Hyperliquid, Binance, Bybit, Lighter, and dYdX.">
   <meta name="twitter:image" content="${BASE_URL}/og/default.svg">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="alternate" type="application/rss+xml" title="FundingRadar Live Perp Funding Arbitrage Feed (RSS)" href="${BASE_URL}/feed.xml">
+  <link rel="alternate" type="application/feed+json" title="FundingRadar Live Perp Funding Arbitrage Feed (JSON)" href="${BASE_URL}/feed.json">
   <script type="application/ld+json">${jsonLd}</script>
   <style>
     :root{--bg:#07090b;--panel:#0d1014;--panel2:#12171e;--line:#1f2732;--text:#edeae0;--muted:#8d97a6;--emerald:#34d399;--amber:#f59e0b;--rose:#fb7185;--cyan:#38bdf8;--mono:"SFMono-Regular",ui-monospace,Menlo,Consolas,monospace;--sans:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif}
@@ -3464,6 +3485,8 @@ export function renderSymbolFundingNotFoundHtml(rawSymbol = "") {
   <meta name="robots" content="noindex, follow">
   <meta name="theme-color" content="#07090b">
   <link rel="icon" type="image/svg+xml" href="${FAVICON_DATA_URI}">
+  <link rel="alternate" type="application/rss+xml" title="FundingRadar Live Perp Funding Arbitrage Feed (RSS)" href="${BASE_URL}/feed.xml">
+  <link rel="alternate" type="application/feed+json" title="FundingRadar Live Perp Funding Arbitrage Feed (JSON)" href="${BASE_URL}/feed.json">
   <style>
     :root{--bg:#07090b;--panel:#0d1014;--panel2:#12171e;--line:#1f2732;--text:#edeae0;--muted:#8d97a6;--emerald:#34d399;--rose:#fb7185;--mono:"SFMono-Regular",ui-monospace,Menlo,Consolas,monospace;--sans:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif}
     *{box-sizing:border-box}
@@ -3653,6 +3676,8 @@ export function renderSymbolFundingSeoHtml(
   <meta name="twitter:description" content="${escHtml(metaDesc)}">
   <meta name="twitter:image" content="${escHtml(ogImageUrl)}">
   <link rel="icon" type="image/svg+xml" href="${FAVICON_DATA_URI}">
+  <link rel="alternate" type="application/rss+xml" title="FundingRadar Live Perp Funding Arbitrage Feed (RSS)" href="${BASE_URL}/feed.xml">
+  <link rel="alternate" type="application/feed+json" title="FundingRadar Live Perp Funding Arbitrage Feed (JSON)" href="${BASE_URL}/feed.json">
   <script type="application/ld+json">${jsonLd}</script>
   <style>
     :root{--bg:#07090b;--panel:#0d1014;--panel2:#12171e;--line:#1f2732;--text:#edeae0;--muted:#8d97a6;--emerald:#34d399;--amber:#f59e0b;--rose:#fb7185;--cyan:#38bdf8;--mono:"SFMono-Regular",ui-monospace,Menlo,Consolas,monospace;--sans:Inter,ui-sans-serif,system-ui,-apple-system,sans-serif}
@@ -5393,6 +5418,232 @@ const SERVER_JSON = {
 const FAVICON_SVG = FAVICON_SVG_SOURCE;
 
 /* ------------------------------------------------------------------ */
+/* Live RSS 2.0 (/feed.xml) & JSON Feed 1.1 (/feed.json)              */
+/* ------------------------------------------------------------------ */
+
+function toSafeFeedDate(value, fallbackMs = Date.now()) {
+  if (value instanceof Date && Number.isFinite(value.getTime())) return value;
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    const ms = value < 1e12 ? value * 1000 : value;
+    const d = new Date(ms);
+    if (Number.isFinite(d.getTime())) return d;
+  }
+  if (typeof value === "string" && value.trim()) {
+    const n = Number(value);
+    if (Number.isFinite(n) && n > 0) {
+      const ms = n < 1e12 ? n * 1000 : n;
+      const d = new Date(ms);
+      if (Number.isFinite(d.getTime())) return d;
+    }
+    const d = new Date(value);
+    if (Number.isFinite(d.getTime())) return d;
+  }
+  return new Date(fallbackMs);
+}
+
+function formatFeedUsdPrice(price) {
+  const n = Number(price);
+  if (!Number.isFinite(n) || n <= 0) return "$0";
+  if (n >= 1000) return `$${n.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+  if (n >= 1) return `$${n.toFixed(2)}`;
+  return `$${n.toFixed(4)}`;
+}
+
+export async function buildFundingFeedItems(env = {}, baseUrl = BASE_URL, { maxItems = 25 } = {}) {
+  const base = String(baseUrl || BASE_URL).replace(/\/+$/, "");
+  const nowMs = Date.now();
+  let snapshot = null;
+  let pmData = null;
+
+  try {
+    snapshot = await getSnapshot(env);
+    pmData = snapshot?.polymarketPerps || null;
+  } catch {
+    try {
+      pmData = await loadPolymarketPerps(env);
+    } catch {
+      pmData = null;
+    }
+  }
+
+  const cap = Math.max(1, Math.min(25, Number(maxItems) || 25));
+  const oppItems = [];
+  const rawOpps = Array.isArray(snapshot?.opportunities) ? snapshot.opportunities : [];
+  const liquidOpps = filterOpportunities(rawOpps, { minOiUsd: 500_000 });
+  const orderedOpps = [];
+  const seenOppIds = new Set();
+  for (const opp of [...liquidOpps, ...rawOpps]) {
+    if (!opp || !opp.symbol) continue;
+    const key = String(opp.id || `${opp.symbol}:${opp.shortVenue}:${opp.longVenue}`);
+    if (seenOppIds.has(key)) continue;
+    seenOppIds.add(key);
+    orderedOpps.push(opp);
+  }
+
+  const snapDate = toSafeFeedDate(snapshot?.fetchedAt, nowMs);
+  for (const opp of orderedOpps) {
+    const sym = String(opp.symbol).toUpperCase();
+    const url = `${base}/funding/${encodeURIComponent(sym)}`;
+    const gross = Number(opp.grossSpreadApr || 0).toFixed(1);
+    const net = Number(opp.netSpreadApr || 0).toFixed(1);
+    const shortLabel = String(opp.shortVenueLabel || opp.shortVenue || "Short");
+    const longLabel = String(opp.longVenueLabel || opp.longVenue || "Long");
+    const shortApr = `${Number(opp.shortApr || 0) >= 0 ? "+" : ""}${Number(opp.shortApr || 0).toFixed(1)}%`;
+    const longApr = `${Number(opp.longApr || 0) >= 0 ? "+" : ""}${Number(opp.longApr || 0).toFixed(1)}%`;
+    const oi = formatUsd(Number(opp.hlOpenInterestUsd || opp.totalOpenInterestUsd || 0));
+    const score = Number(opp.arbScore || 0);
+    const venuesCount = Number(opp.venuesCount || 2);
+    const isPmLeg = opp.shortVenue === "polymarket_perps" || opp.longVenue === "polymarket_perps";
+    const sharpCta = isPmLeg
+      ? `https://sharp.monis.dpdns.org/perps/${encodeURIComponent(`${sym}-USD`)}`
+      : "https://sharp.monis.dpdns.org/perps";
+    oppItems.push({
+      id: `funding-radar:opp:${String(opp.id || `${sym}:${opp.shortVenue}:${opp.longVenue}`)}`,
+      url,
+      symbol: sym,
+      title: `[${sym}] ${gross}% Gross / ${net}% Net 7d APR — Short ${shortLabel} vs Long ${longLabel} (Score ${score})`,
+      content_text: `Live Cross-Venue Perp Funding Arbitrage on ${sym}: Short ${shortLabel} (${shortApr} APR) vs Long ${longLabel} (${longApr} APR). Gross ${gross}% APR, 7d fee-adjusted net ${net}% APR, OI ${oi} across ${venuesCount} venues. Compare Polymarket Perps on Sharp (${sharpCta}) or bridge USDC cross-chain via AgentRoute (https://route.monis.dpdns.org).`,
+      date_published: snapDate.toISOString(),
+      pubDate: snapDate.toUTCString(),
+      category: "Funding Arbitrage",
+      tags: [
+        "perps",
+        "funding-arbitrage",
+        sym.toLowerCase(),
+        String(opp.shortVenue || "").toLowerCase(),
+        String(opp.longVenue || "").toLowerCase()
+      ].filter(Boolean)
+    });
+  }
+
+  const pmItems = [];
+  const pmMarkets = Array.isArray(pmData?.markets) ? pmData.markets : [];
+  const sortedPm = [...pmMarkets].sort(
+    (a, b) =>
+      Math.abs(Number(b?.fundingAprPct || 0)) - Math.abs(Number(a?.fundingAprPct || 0)) ||
+      Number(b?.oiUsd || 0) - Number(a?.oiUsd || 0)
+  );
+  for (const m of sortedPm) {
+    if (!m || !m.symbol) continue;
+    const polySym = String(m.symbol).toUpperCase();
+    const routeSym = String(m.baseAsset || polySym.replace(/-USD$/, "") || polySym).toUpperCase();
+    const url = `${base}/funding/${encodeURIComponent(routeSym)}`;
+    const sharpUrl = `https://sharp.monis.dpdns.org/perps/${encodeURIComponent(polySym)}`;
+    const apr = Number(m.fundingAprPct || 0);
+    const aprStr = `${apr >= 0 ? "+" : ""}${apr.toFixed(1)}%`;
+    const rate1h = `${Number(m.fundingRate1h || 0) >= 0 ? "+" : ""}${(Number(m.fundingRate1h || 0) * 100).toFixed(4)}%`;
+    const cat = String(m.category || "other").toLowerCase();
+    const date = toSafeFeedDate(m.timestamp || pmData?.fetchedAt || snapshot?.fetchedAt, nowMs);
+    pmItems.push({
+      id: `funding-radar:pm:${polySym}`,
+      url,
+      symbol: routeSym,
+      title: `[POLYMARKET PERPS ${polySym}] ${aprStr} APR Funding | Mark ${formatFeedUsdPrice(m.markPrice)} | OI ${formatUsd(m.oiUsd)}`,
+      content_text: `Polymarket Perps (${cat}) live 1h funding ${rate1h} (${aprStr} APR), Open Interest ${formatUsd(m.oiUsd)}, Longs ${Number(m.longCount || 0)} / Shorts ${Number(m.shortCount || 0)}. Trade on Sharp Perps (${sharpUrl}) or bridge USDC cross-chain via AgentRoute (https://route.monis.dpdns.org).`,
+      date_published: date.toISOString(),
+      pubDate: date.toUTCString(),
+      category: "Polymarket Perps",
+      tags: ["polymarket-perps", "funding-arbitrage", cat, routeSym.toLowerCase()]
+    });
+  }
+
+  const selected = [];
+  const seenIds = new Set();
+  const seenPmSyms = new Set();
+  const pushBatch = (list, limit, skipExistingSym = false) => {
+    let added = 0;
+    for (const item of list) {
+      if (selected.length >= cap || added >= limit) break;
+      if (seenIds.has(item.id)) continue;
+      if (skipExistingSym && item.symbol && seenPmSyms.has(item.symbol)) continue;
+      seenIds.add(item.id);
+      if (item.symbol) seenPmSyms.add(item.symbol);
+      selected.push(item);
+      added += 1;
+    }
+  };
+
+  // Top 20 cross-venue arbitrage spreads + up to 5 featured Polymarket Perps contracts, topped up to 25
+  pushBatch(oppItems, 20, false);
+  pushBatch(pmItems, 5, true);
+  pushBatch(oppItems, cap, false);
+  pushBatch(pmItems, cap, false);
+
+  if (selected.length === 0) {
+    const fallbackDate = new Date(nowMs);
+    selected.push({
+      id: "funding-radar:status:live-feed",
+      url: `${base}/polymarket-perps-funding`,
+      title: "FundingRadar — Live 8-Venue Perps Funding Arbitrage Spreads",
+      content_text: `Real-time cross-venue perpetual funding arbitrage across Polymarket Perps, Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io. Trade on Sharp Perps (https://sharp.monis.dpdns.org/perps) or bridge USDC via AgentRoute (https://route.monis.dpdns.org).`,
+      date_published: fallbackDate.toISOString(),
+      pubDate: fallbackDate.toUTCString(),
+      category: "FundingRadar Status",
+      tags: ["perps", "funding-arbitrage", "polymarket-perps"]
+    });
+  }
+
+  return {
+    items: selected,
+    buildDate: new Date(nowMs)
+  };
+}
+
+export function renderFundingRssXml(items, baseUrl = BASE_URL, buildDate = new Date()) {
+  const base = String(baseUrl || BASE_URL).replace(/\/+$/, "");
+  const list = Array.isArray(items) ? items : [];
+  const safeBuildDate = toSafeFeedDate(buildDate, Date.now()).toUTCString();
+  const itemXml = list
+    .map((item) => {
+      const cat = item.category ? `\n      <category>${escXml(item.category)}</category>` : "";
+      return `    <item>
+      <title>${escXml(item.title)}</title>
+      <link>${escXml(item.url)}</link>
+      <guid isPermaLink="false">${escXml(item.id)}</guid>
+      <pubDate>${escXml(item.pubDate || toSafeFeedDate(item.date_published, Date.now()).toUTCString())}</pubDate>${cat}
+      <description>${escXml(item.content_text)}</description>
+    </item>`;
+    })
+    .join("\n");
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>${escXml("FundingRadar — Live Cross-Venue Perp Funding Arbitrage Feed")}</title>
+    <link>${escXml(`${base}/`)}</link>
+    <description>${escXml("Top live cross-venue perpetual funding rate arbitrage spreads across Polymarket Perps, Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io, with Sharp Perps & AgentRoute bridge links.")}</description>
+    <language>en-us</language>
+    <lastBuildDate>${escXml(safeBuildDate)}</lastBuildDate>
+    <atom:link href="${escXml(`${base}/feed.xml`)}" rel="self" type="application/rss+xml"/>
+${itemXml}
+  </channel>
+</rss>
+`;
+}
+
+export function renderFundingJsonFeed(items, baseUrl = BASE_URL) {
+  const base = String(baseUrl || BASE_URL).replace(/\/+$/, "");
+  const list = Array.isArray(items) ? items : [];
+  return {
+    version: "https://jsonfeed.org/version/1.1",
+    title: "FundingRadar — Live Cross-Venue Perp Funding Arbitrage Feed",
+    home_page_url: `${base}/`,
+    feed_url: `${base}/feed.json`,
+    description:
+      "Top live cross-venue perpetual funding rate arbitrage spreads across Polymarket Perps, Hyperliquid, Binance, Bybit, Lighter, dYdX v4, Aster DEX, Bitget, and Gate.io, with Sharp Perps & AgentRoute bridge links.",
+    language: "en-US",
+    items: list.map((item) => ({
+      id: String(item.id || ""),
+      url: String(item.url || `${base}/`),
+      title: String(item.title || ""),
+      content_text: String(item.content_text || ""),
+      date_published: String(item.date_published || new Date().toISOString()),
+      tags: Array.isArray(item.tags) ? item.tags.map((t) => String(t)) : []
+    }))
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* Worker Fetch Router                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -5676,6 +5927,34 @@ export async function fetch(request, env = {}, ctx = {}) {
     }
     if (path === "/sitemap.xml") {
       return textResponse(SITEMAP_XML, "application/xml");
+    }
+    if (path === "/feed.xml") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET or HEAD for /feed.xml.");
+      }
+      if (request.method === "HEAD") {
+        return new Response(null, { status: 200, headers: FEED_RSS_HEADERS });
+      }
+      const baseUrl = String(env.PUBLIC_BASE_URL || BASE_URL).replace(/\/+$/, "");
+      const { items, buildDate } = await buildFundingFeedItems(env, baseUrl, { maxItems: 25 });
+      return new Response(renderFundingRssXml(items, baseUrl, buildDate), {
+        status: 200,
+        headers: FEED_RSS_HEADERS
+      });
+    }
+    if (path === "/feed.json") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return errorResponse(405, "method_not_allowed", "Use GET or HEAD for /feed.json.");
+      }
+      if (request.method === "HEAD") {
+        return new Response(null, { status: 200, headers: FEED_JSON_HEADERS });
+      }
+      const baseUrl = String(env.PUBLIC_BASE_URL || BASE_URL).replace(/\/+$/, "");
+      const { items } = await buildFundingFeedItems(env, baseUrl, { maxItems: 25 });
+      return new Response(JSON.stringify(renderFundingJsonFeed(items, baseUrl), null, 2), {
+        status: 200,
+        headers: FEED_JSON_HEADERS
+      });
     }
     if (path === "/server.json") {
       return jsonResponse(SERVER_JSON, 200, { "cache-control": "public, max-age=300" });
