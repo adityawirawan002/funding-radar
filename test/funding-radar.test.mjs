@@ -2281,4 +2281,60 @@ describe("Live RSS 2.0 (/feed.xml) and JSON Feed 1.1 (/feed.json)", () => {
     const postRes = await worker.fetch(new Request("https://funding.monis.dpdns.org/.well-known/glama.json", { method: "POST" }), env);
     assert.equal(postRes.status, 405);
   });
+
+  it("Wave 43B: adds actionable fundingUrl, perpsTradeUrl, terminalUrl, and bridgeUrl to all 3 MCP tools", async () => {
+    const origFetch = globalThis.fetch;
+    __resetSnapshotCache();
+    const { impl } = mockUpstreamFetch();
+    globalThis.fetch = impl;
+    const env = { SIGNING_SECRET: TEST_SECRET, FUNDING_KV: createMockKv() };
+    try {
+      const callMcp = async (id, name, args) => {
+        const res = await worker.fetch(
+          new Request("https://funding.monis.dpdns.org/mcp", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } })
+          }),
+          env
+        );
+        assert.equal(res.status, 200);
+        return (await res.json()).result.structuredContent;
+      };
+
+      const top = await callMcp(431, "get_top_funding_arbs", { limit: 5 });
+      assert.equal(top.terminalUrl, "https://funding.monis.dpdns.org/");
+      assert.equal(top.bridgeUrl, "https://route.monis.dpdns.org/bridge/base-to-polygon");
+      assert.ok(top.opportunities.length > 0);
+      assert.equal(
+        top.opportunities[0].fundingUrl,
+        `https://funding.monis.dpdns.org/funding/${encodeURIComponent(top.opportunities[0].symbol)}`
+      );
+
+      const sym = await callMcp(432, "get_symbol_funding_rates", { symbol: "BTC" });
+      assert.equal(sym.ok, true);
+      assert.equal(sym.fundingUrl, "https://funding.monis.dpdns.org/funding/BTC");
+      assert.equal(sym.terminalUrl, "https://funding.monis.dpdns.org/");
+      assert.equal(sym.bridgeUrl, "https://route.monis.dpdns.org/bridge/base-to-polygon");
+
+      const perps = await callMcp(433, "get_polymarket_perps_funding", { limit: 5 });
+      assert.equal(perps.ok, true);
+      assert.equal(perps.terminalUrl, "https://funding.monis.dpdns.org/polymarket-perps-funding");
+      assert.equal(perps.bridgeUrl, "https://route.monis.dpdns.org/bridge/base-to-polygon");
+      assert.ok(perps.markets.length > 0);
+      const first = perps.markets[0];
+      const expectedBase = String(first.normalizedSymbol || first.baseAsset || first.symbol).toUpperCase();
+      assert.equal(
+        first.fundingUrl,
+        `https://funding.monis.dpdns.org/funding/${encodeURIComponent(expectedBase)}`
+      );
+      assert.equal(
+        first.perpsTradeUrl,
+        `https://sharp.monis.dpdns.org/perps/${encodeURIComponent(first.symbol)}`
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      __resetSnapshotCache();
+    }
+  });
 });

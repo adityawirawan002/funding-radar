@@ -5003,7 +5003,7 @@ async function mcpHandle(message, request, env) {
       const sort = String(args.sort || "apr").trim().toLowerCase();
       const symbol = args.symbol ? String(args.symbol) : "";
       const limit = intParam(args.limit, 25, 1, 100);
-      const markets = filterPolymarketPerps(pm.markets, { category, sort, symbol, limit });
+      const markets = filterPolymarketPerps(pm.markets, { category, sort, symbol, limit }).map(enrichPerpsMarket);
       return mcpOk(
         id,
         mcpToolResult({
@@ -5019,7 +5019,9 @@ async function mcpHandle(message, request, env) {
           category,
           sort,
           stats: pm.stats,
-          markets
+          markets,
+          terminalUrl: FUNDING_PERPS_TERMINAL_URL,
+          bridgeUrl: FUNDING_BRIDGE_URL
         })
       );
     }
@@ -5042,7 +5044,7 @@ async function mcpHandle(message, request, env) {
       const pool = dexOnly ? snapshot.dexOpportunities : snapshot.opportunities;
       const opportunities = filterOpportunities(pool, { minOiUsd, minApr })
         .slice(0, limit)
-        .map((o) => publicOpportunity(o, { pro: false }));
+        .map((o) => enrichFundingOpportunity(publicOpportunity(o, { pro: false })));
       return mcpOk(
         id,
         mcpToolResult({
@@ -5051,7 +5053,9 @@ async function mcpHandle(message, request, env) {
           activeVenues: snapshot.activeVenues,
           count: opportunities.length,
           stats: snapshot.stats,
-          opportunities
+          opportunities,
+          terminalUrl: FUNDING_TERMINAL_URL,
+          bridgeUrl: FUNDING_BRIDGE_URL
         })
       );
     }
@@ -5079,6 +5083,7 @@ async function mcpHandle(message, request, env) {
       }
       const allVenueOpp = snapshot.opportunities.find((o) => o.symbol === normalized) || null;
       const dexOnlyOpp = snapshot.dexOpportunities.find((o) => o.symbol === normalized) || null;
+      const fundingUrl = buildFundingSymbolUrl(normalizeSymbol(coin.symbol) || coin.symbol);
       return mcpOk(
         id,
         mcpToolResult({
@@ -5086,6 +5091,9 @@ async function mcpHandle(message, request, env) {
           tier: "free",
           fetchedAt: snapshot.fetchedAt,
           symbol: coin.symbol,
+          ...(fundingUrl ? { fundingUrl } : {}),
+          terminalUrl: FUNDING_TERMINAL_URL,
+          bridgeUrl: FUNDING_BRIDGE_URL,
           markPrice: coin.markPrice || null,
           hlOpenInterestUsd: coin.hlOpenInterestUsd,
           totalOpenInterestUsd: coin.totalOpenInterestUsd,
@@ -5196,6 +5204,40 @@ async function isRootJsonRpcPost(request) {
   } catch {
     return false;
   }
+}
+
+const FUNDING_TERMINAL_URL = "https://funding.monis.dpdns.org/";
+const FUNDING_PERPS_TERMINAL_URL = "https://funding.monis.dpdns.org/polymarket-perps-funding";
+const FUNDING_BRIDGE_URL = "https://route.monis.dpdns.org/bridge/base-to-polygon";
+
+function buildFundingSymbolUrl(sym) {
+  const base = String(sym || "").trim().toUpperCase();
+  return base ? `https://funding.monis.dpdns.org/funding/${encodeURIComponent(base)}` : null;
+}
+
+function buildPerpsTradeUrl(sym) {
+  const s = String(sym || "").trim();
+  return s ? `https://sharp.monis.dpdns.org/perps/${encodeURIComponent(s)}` : null;
+}
+
+function enrichFundingOpportunity(opp) {
+  if (!opp || typeof opp !== "object") return opp;
+  const base = normalizeSymbol(opp.symbol) || String(opp.symbol || "").trim().toUpperCase();
+  const fundingUrl = buildFundingSymbolUrl(base);
+  return fundingUrl ? { ...opp, fundingUrl } : opp;
+}
+
+function enrichPerpsMarket(m) {
+  if (!m || typeof m !== "object") return m;
+  const base = String(m.normalizedSymbol || m.baseAsset || normalizeSymbol(m.symbol) || m.symbol || "").trim().toUpperCase();
+  const fundingUrl = buildFundingSymbolUrl(base);
+  const perpsTradeUrl = buildPerpsTradeUrl(m.symbol);
+  if (!fundingUrl && !perpsTradeUrl) return m;
+  return {
+    ...m,
+    ...(fundingUrl ? { fundingUrl } : {}),
+    ...(perpsTradeUrl ? { perpsTradeUrl } : {})
+  };
 }
 
 async function handleMcp(request, env) {
